@@ -1,0 +1,2019 @@
+//! Binary container layout, section transition, SEH/unwind, `GUARD_CF`, and IAT synthesis.
+//!
+//! Supports MS-DOS (`com`, `com3part`, `mz16`), Win16 (`bin16`), IA-32 (`PE32`), x86-64 (`PE32+`),
+//! `ARMv4` `WinCE` (`0x01C0`), `ARMv7` Thumb-2 (`0x01C4` `ARMNT`), and `ARM64` (`0xAA64`).
+
+use crate::ast::{BinaryFormat, CanonicalModule, ProcKind, SectionKind, Stmt, TopItem};
+use core::fmt::Write as _;
+use wincmd_diag::{CpuIsa, SourceSpan, TargetAssembler, ToolError};
+
+const SQUOTE: char = 39 as char;
+const LF: char = 10 as char;
+
+const WIN_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{e2011457-1546-43c5-a5fe-008deee3d3f0}"/><supportedOS Id="{35138b9a-5d96-4fbd-8e2d-a2440225f93a}"/><supportedOS Id="{4a2f28e3-53b9-4441-ba9c-d69d4a4a6e38}"/><supportedOS Id="{1f676c76-80e1-4239-95bb-83d0f6d0da78}"/><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility><application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware></windowsSettings></application></assembly>"#;
+
+/// Container sub-mode for the `FASM` x86/x64 backend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FasmPeMode {
+    /// Default mode (`MS COFF` on IA-32, direct `PE64` executable on x86-64).
+    #[default]
+    Default,
+    /// Direct linker-free `PE32` executable (`fasm-pe32`).
+    DirectPe32,
+    /// Linkable `MS64 COFF` object (`fasm-coff`).
+    Coff64,
+}
+
+/// Mutable per-module section & synthetic table tracking state during lowering.
+pub struct SectionState {
+    /// Currently open section (`None` prior to first `@section`).
+    pub active: Option<SectionKind>,
+    /// Active segment origin symbol for alignment padding (`wincmd_seg_base`, `wincmd_res_base`, etc.).
+    pub seg_base: String,
+    /// Current `FASMARM` manual `PE32` section index.
+    pub armnt_idx: usize,
+    /// Previously opened `FASMARM` `PE32` section kind.
+    pub armnt_prev_kind: Option<SectionKind>,
+    /// Whether `_load_config_used` / `__load_config_used` has been emitted.
+    pub emitted_load_config: bool,
+    /// Whether `__chkstk` and `__wincmd_cfg_nop` have been emitted.
+    pub emitted_cfg_nop: bool,
+    /// Whether `__wincmd_gs_cookie` has been emitted (`ARM64`).
+    pub emitted_gs_cookie: bool,
+    /// Active `FASM` PE/COFF container mode.
+    pub fasm_mode: FasmPeMode,
+}
+
+impl SectionState {
+    /// Creates initial [`SectionState`] for a module lowering pass.
+    #[must_use]
+    pub fn new(fasm_mode: FasmPeMode) -> Self {
+        Self {
+            active: None,
+            seg_base: String::from("wincmd_seg_base"),
+            armnt_idx: 0,
+            armnt_prev_kind: None,
+            emitted_load_config: false,
+            emitted_cfg_nop: false,
+            emitted_gs_cookie: false,
+            fasm_mode,
+        }
+    }
+}
+
+/// Descriptor for procedure prologue/epilogue framing emission.
+pub struct ProcEmitReq<'a> {
+    /// Enclosing canonical module.
+    pub module: &'a CanonicalModule,
+    /// Procedure symbol name.
+    pub name: &'a str,
+    /// Procedure framing flavor.
+    pub kind: &'a ProcKind,
+    /// Procedure body statements.
+    pub body: &'a [Stmt],
+    /// Active segment origin symbol.
+    pub active_seg_base: &'a str,
+    /// Target assembler.
+    pub target: TargetAssembler,
+    /// Header source span for diagnostics.
+    pub span: &'a SourceSpan,
+}
+
+/// Emits the format/CPU preamble for `module` on `target`.
+///
+/// # Errors
+///
+/// Returns [`ToolError::Lowering`] if `module.format` is unsupported by `target`.
+pub fn emit_module_preamble(
+    out: &mut String,
+    module: &CanonicalModule,
+    target: TargetAssembler,
+    fasm_mode: FasmPeMode,
+) -> Result<(), ToolError> {
+    if module.format == BinaryFormat::Include {
+        return Ok(());
+    }
+    if target.supports_isa(CpuIsa::X86_8086) {
+        emit_x86_preamble(out, module, target, fasm_mode)
+    } else {
+        emit_arm_preamble(out, module, target)
+    }
+}
+
+/// Transitions to `kind` (`@section`), closing any open segment and synthesizing required tables.
+///
+/// # Errors
+///
+/// Returns [`ToolError::Lowering`] if `kind` is invalid for `module.format`.
+pub fn switch_module_section(
+    out: &mut String,
+    state: &mut SectionState,
+    module: &CanonicalModule,
+    kind: SectionKind,
+    target: TargetAssembler,
+    span: &SourceSpan,
+) -> Result<(), ToolError> {
+    let fmt = module.format;
+    if state.active == Some(SectionKind::Text)
+        && kind != SectionKind::Text
+        && !state.emitted_cfg_nop
+    {
+        if fmt == BinaryFormat::Coff64 {
+            emit_coff64_cfg_nop(out, target);
+            state.emitted_cfg_nop = true;
+        } else if matches!(fmt, BinaryFormat::ArmV7Pe | BinaryFormat::Arm64Pe) {
+            emit_arm_cfg_and_chkstk(out, fmt, target);
+            state.emitted_cfg_nop = true;
+        }
+    }
+    close_open_section(out, fmt, state.active, target);
+    if matches!(fmt, BinaryFormat::ArmV4Pe | BinaryFormat::ArmV7Pe)
+        && target == TargetAssembler::FasmArm
+    {
+        let base = if fmt == BinaryFormat::ArmV4Pe {
+            "0x00010000"
+        } else {
+            "0x00400000"
+        };
+        if let Some(prev_k) = state.armnt_prev_kind {
+            close_fasmarm_pe32_section(out, state.armnt_idx - 1, prev_k);
+        }
+        open_fasmarm_pe32_section(out, fmt, kind, state.armnt_idx, base);
+        state.armnt_prev_kind = Some(kind);
+        state.armnt_idx += 1;
+        state.seg_base = String::from("wincmd_seg_base");
+    } else {
+        state.seg_base = open_section(out, fmt, kind, target, span)?;
+    }
+    if fmt == BinaryFormat::Coff32
+        && kind == SectionKind::Rdata
+        && let Some(seh) = module.safeseh.as_deref()
+        && !state.emitted_load_config
+    {
+        emit_coff32_load_config(out, seh, target, state.fasm_mode);
+        state.emitted_load_config = true;
+    }
+    if fmt == BinaryFormat::Coff64 && kind == SectionKind::Rdata && !state.emitted_load_config {
+        emit_coff64_load_config(out, module, target, state.fasm_mode);
+        state.emitted_load_config = true;
+    }
+    if matches!(fmt, BinaryFormat::ArmV7Pe | BinaryFormat::Arm64Pe)
+        && kind == SectionKind::Rdata
+        && !state.emitted_load_config
+    {
+        emit_arm_load_config(out, module, target);
+        state.emitted_load_config = true;
+    }
+    if fmt == BinaryFormat::Arm64Pe && kind == SectionKind::Data && !state.emitted_gs_cookie {
+        emit_arm64_gs_cookie(out, target);
+        state.emitted_gs_cookie = true;
+    }
+    state.active = Some(kind);
+    Ok(())
+}
+
+/// Closes open sections and emits synthetic `.idata`, `.pdata`, `.xdata`, `.rsrc`, and `.reloc` sections.
+pub fn finalize_module_sections(
+    out: &mut String,
+    module: &CanonicalModule,
+    state: &mut SectionState,
+    win64_frames: &[(String, u32, Vec<String>)],
+    target: TargetAssembler,
+) {
+    if state.active == Some(SectionKind::Text) && !state.emitted_cfg_nop {
+        if module.format == BinaryFormat::Coff64 {
+            emit_coff64_cfg_nop(out, target);
+            state.emitted_cfg_nop = true;
+        } else if matches!(module.format, BinaryFormat::ArmV7Pe | BinaryFormat::Arm64Pe) {
+            emit_arm_cfg_and_chkstk(out, module.format, target);
+            state.emitted_cfg_nop = true;
+        }
+    }
+    close_open_section(out, module.format, state.active, target);
+    if module.format == BinaryFormat::Coff32
+        && let Some(seh) = module.safeseh.as_deref()
+    {
+        if !state.emitted_load_config {
+            emit_standard_section(out, BinaryFormat::Coff32, SectionKind::Rdata, target);
+            emit_coff32_load_config(out, seh, target, state.fasm_mode);
+        }
+        if target == TargetAssembler::Fasm && state.fasm_mode != FasmPeMode::DirectPe32 {
+            let _ = writeln!(out, "section {SQUOTE}.sxdata{SQUOTE} linkinfo{LF}    dd 1");
+        }
+    }
+    if module.format == BinaryFormat::Coff32
+        && target == TargetAssembler::Fasm
+        && state.fasm_mode == FasmPeMode::DirectPe32
+    {
+        emit_fasm_pe32_idata_and_reloc(out, module);
+    }
+    if matches!(module.format, BinaryFormat::ArmV4Pe | BinaryFormat::ArmV7Pe) {
+        finalize_arm32_pe_sections(out, module, state, win64_frames, target);
+    }
+    if module.format == BinaryFormat::Arm64Pe {
+        finalize_arm64_pe_sections(out, module, state, win64_frames, target);
+    }
+    if module.format == BinaryFormat::Coff64 {
+        if !state.emitted_cfg_nop {
+            emit_standard_section(out, BinaryFormat::Coff64, SectionKind::Text, target);
+            emit_coff64_cfg_nop(out, target);
+            state.emitted_cfg_nop = true;
+        }
+        if !state.emitted_load_config {
+            emit_standard_section(out, BinaryFormat::Coff64, SectionKind::Rdata, target);
+            emit_coff64_load_config(out, module, target, state.fasm_mode);
+            state.emitted_load_config = true;
+        }
+        if !win64_frames.is_empty() {
+            emit_win64_unwind_tables(out, win64_frames, target, state.fasm_mode);
+        }
+        if target == TargetAssembler::Fasm && state.fasm_mode != FasmPeMode::Coff64 {
+            emit_fasm_pe64_idata(out, module);
+            emit_fasm_pe64_rsrc_and_reloc(out);
+        }
+    }
+}
+
+/// Emits format-specific end-of-module directives (`_STACK`, `END`, `__mz_img_end`, etc.).
+pub fn emit_module_trailer(out: &mut String, module: &CanonicalModule, target: TargetAssembler) {
+    match (module.format, target) {
+        (BinaryFormat::Mz16, TargetAssembler::Nasm) => {
+            let _ = writeln!(
+                out,
+                "SEGMENT _STACK STACK CLASS=STACK ALIGN=16{LF}    resb 1024"
+            );
+        }
+        (BinaryFormat::Mz16, TargetAssembler::Fasm) => {
+            let _ = writeln!(
+                out,
+                "__mz_text_end = $ - wincmd_seg_base{LF}__mz_img_end = 32 + __mz_text_end"
+            );
+        }
+        (BinaryFormat::Mz16, TargetAssembler::Jwasm) => {
+            let _ = writeln!(
+                out,
+                "_TEXT ENDS{LF}_STACK SEGMENT PARA STACK 'STACK'{LF}    DB 1024 DUP (?){LF}_STACK ENDS"
+            );
+            if let Some(ent) = &module.entry {
+                let _ = writeln!(out, "END {ent}");
+            } else {
+                out.push_str("END");
+                out.push(LF);
+            }
+        }
+        (BinaryFormat::Com, TargetAssembler::Jwasm) => {
+            out.push_str("_TEXT ENDS");
+            out.push(LF);
+            if let Some(ent) = &module.entry {
+                let _ = writeln!(out, "END {ent}");
+            } else {
+                out.push_str("END");
+                out.push(LF);
+            }
+        }
+        (BinaryFormat::Bin16, TargetAssembler::Jwasm) => {
+            out.push_str("_TEXT ENDS");
+            out.push(LF);
+            out.push_str("END");
+            out.push(LF);
+        }
+        (BinaryFormat::Com3Part, TargetAssembler::Jwasm) => {
+            if let Some(ent) = &module.entry {
+                let _ = writeln!(out, "END {ent}");
+            } else {
+                out.push_str("END");
+                out.push(LF);
+            }
+        }
+        (BinaryFormat::Coff32 | BinaryFormat::Coff64, TargetAssembler::Jwasm) => {
+            out.push_str("END");
+            out.push(LF);
+        }
+        (_, TargetAssembler::ArmAsm) if module.format != BinaryFormat::Include => {
+            out.push_str("    END");
+            out.push(LF);
+        }
+        _ => {}
+    }
+}
+
+/// Emits procedure header/prologue (`PROC`, `.thumb_func`, `Win64Frame` SEH prologue).
+///
+/// # Errors
+///
+/// Returns [`ToolError::Lowering`] if `@proc_frame` is used outside `@cpu x64` or on ARM backends.
+pub fn emit_proc_prologue(out: &mut String, req: &ProcEmitReq<'_>) -> Result<(), ToolError> {
+    let module = req.module;
+    let name = req.name;
+    let kind = req.kind;
+    let target = req.target;
+    if matches!(kind, ProcKind::Win64Frame { .. }) && module.cpu != Some(CpuIsa::X86_64) {
+        return Err(ToolError::Lowering {
+            span: req.span.clone(),
+            assembler: target,
+            message: format!("@proc_frame `{name}` requires `@cpu x64`"),
+        });
+    }
+
+    match (kind, target) {
+        (
+            ProcKind::Near | ProcKind::Far,
+            TargetAssembler::Nasm | TargetAssembler::Fasm | TargetAssembler::FasmArm,
+        ) => {
+            let _ = writeln!(out, "{name}:");
+        }
+        (ProcKind::Near, TargetAssembler::Jwasm) => {
+            if module.cpu == Some(CpuIsa::X86_64) || module.format == BinaryFormat::Coff32 {
+                let _ = writeln!(out, "{name} PROC");
+            } else {
+                let _ = writeln!(out, "{name} PROC NEAR");
+            }
+        }
+        (ProcKind::Far, TargetAssembler::Jwasm) => {
+            let _ = writeln!(out, "{name} PROC FAR");
+        }
+        (ProcKind::Near | ProcKind::Far, TargetAssembler::LlvmMc) => {
+            if module.cpu == Some(CpuIsa::ArmV7) {
+                out.push_str(".thumb_func");
+                out.push(LF);
+            } else if module.cpu == Some(CpuIsa::ArmV4) {
+                let _ = writeln!(out, ".ifdef __WINCMD_THUMB2{LF}.thumb_func{LF}.endif");
+            }
+            let _ = writeln!(out, "{name}:");
+        }
+        (ProcKind::Near | ProcKind::Far, TargetAssembler::ArmAsm) => {
+            let _ = writeln!(out, "{name} PROC");
+        }
+        (
+            ProcKind::Win64Frame {
+                stack_alloc,
+                saved_regs,
+            },
+            _,
+        ) => emit_win64_frame_prologue(out, req, *stack_alloc, saved_regs)?,
+    }
+    Ok(())
+}
+
+/// Emits procedure footer/end markers (`__end:`, `.ltorg`, `ENDP`).
+pub fn emit_proc_epilogue(out: &mut String, req: &ProcEmitReq<'_>) {
+    match (req.kind, req.target) {
+        (ProcKind::Win64Frame { .. }, TargetAssembler::Nasm | TargetAssembler::Fasm)
+        | (_, TargetAssembler::FasmArm) => {
+            let _ = writeln!(out, "{}__end:", req.name);
+        }
+        (_, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(out, ".L{}__end:", req.name);
+            if req.module.cpu == Some(CpuIsa::ArmV4) {
+                let _ = writeln!(out, ".ifndef __WINCMD_THUMB2{LF}    .ltorg{LF}.endif");
+            }
+        }
+        (_, TargetAssembler::Jwasm | TargetAssembler::ArmAsm) => {
+            let _ = writeln!(out, "{} ENDP", req.name);
+        }
+        _ => {}
+    }
+}
+
+/// Emits `@epilog_ret` instructions matching the enclosing `@proc_frame`.
+///
+/// # Errors
+///
+/// Returns [`ToolError::Lowering`] if invoked outside a `@proc_frame` block.
+pub fn emit_win64_epilog_ret(
+    out: &mut String,
+    proc_kind: Option<&ProcKind>,
+    span: &SourceSpan,
+    target: TargetAssembler,
+) -> Result<(), ToolError> {
+    let Some(ProcKind::Win64Frame {
+        stack_alloc,
+        saved_regs,
+    }) = proc_kind
+    else {
+        return Err(ToolError::Lowering {
+            span: span.clone(),
+            assembler: target,
+            message: "@epilog_ret is only valid inside `@proc_frame`".into(),
+        });
+    };
+    if *stack_alloc > 0 {
+        let _ = writeln!(out, "    lea rsp, [rsp + {stack_alloc}]");
+    }
+    for reg in saved_regs.iter().rev() {
+        let _ = writeln!(out, "    pop {reg}");
+    }
+    out.push_str("    ret");
+    out.push(LF);
+    Ok(())
+}
+
+fn emit_win64_frame_prologue(
+    out: &mut String,
+    req: &ProcEmitReq<'_>,
+    stack_alloc: u32,
+    saved_regs: &[String],
+) -> Result<(), ToolError> {
+    let name = req.name;
+    let is_glob = collect_coff64_gfids(req.module).contains(&name);
+    match req.target {
+        TargetAssembler::Nasm | TargetAssembler::Fasm => {
+            let _ = writeln!(out, "{name}:");
+            if is_glob {
+                let _ = writeln!(out, "    db 0xF3, 0x0F, 0x1E, 0xFA");
+            }
+            for (idx, reg) in saved_regs.iter().enumerate() {
+                let _ = writeln!(out, "    push {reg}");
+                let _ = writeln!(out, "{name}__push_{idx}:");
+            }
+            if stack_alloc >= 4096 {
+                let _ = writeln!(
+                    out,
+                    "    mov eax, {stack_alloc}{LF}    call __chkstk{LF}    sub rsp, rax"
+                );
+            } else if stack_alloc > 0 {
+                let _ = writeln!(out, "    sub rsp, {stack_alloc}");
+            }
+            let _ = writeln!(out, "{name}__prolog_end:");
+        }
+        TargetAssembler::Jwasm => {
+            let _ = writeln!(out, "{name} PROC FRAME");
+            if is_glob {
+                let _ = writeln!(out, "    DB 0F3h, 0Fh, 1Eh, 0FAh");
+            }
+            for reg in saved_regs {
+                let _ = writeln!(out, "    push {reg}");
+                let _ = writeln!(out, "    .PUSHREG {reg}");
+            }
+            if stack_alloc >= 4096 {
+                let _ = writeln!(
+                    out,
+                    "    mov eax, {stack_alloc}{LF}    call __chkstk{LF}    sub rsp, rax"
+                );
+                let _ = writeln!(out, "    .ALLOCSTACK {stack_alloc}");
+            } else if stack_alloc > 0 {
+                let _ = writeln!(out, "    sub rsp, {stack_alloc}");
+                let _ = writeln!(out, "    .ALLOCSTACK {stack_alloc}");
+            }
+            out.push_str("    .ENDPROLOG");
+            out.push(LF);
+        }
+        TargetAssembler::FasmArm | TargetAssembler::LlvmMc | TargetAssembler::ArmAsm => {
+            return Err(ToolError::Lowering {
+                span: req.span.clone(),
+                assembler: req.target,
+                message: "@proc_frame is only valid for x86-64 assemblers".into(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn emit_mz16_preamble(out: &mut String, module: &CanonicalModule, target: TargetAssembler) {
+    match target {
+        TargetAssembler::Nasm => {
+            emit_nasm_cpu(out, module.cpu);
+            let _ = writeln!(
+                out,
+                "BITS 16{LF}SEGMENT _TEXT PUBLIC CLASS=CODE ALIGN=16 USE16{LF}..start:{LF}wincmd_seg_base:"
+            );
+        }
+        TargetAssembler::Fasm => {
+            let ent = module.entry.as_deref().unwrap_or("mz_start");
+            let _ = writeln!(
+                out,
+                "format binary as 'exe'{LF}use16{LF}dw 0x5A4D, (__mz_img_end mod 512), ((__mz_img_end + 511) / 512), 0, 2, 64, 0xFFFF{LF}dw ((__mz_text_end + 15) / 16), 0x0400, 0, {ent}, 0, 0x001C, 0, 0, 0{LF}org 0x0000{LF}wincmd_seg_base:"
+            );
+        }
+        _ => {
+            emit_jwasm_cpu(out, module.cpu);
+            let _ = writeln!(
+                out,
+                "OPTION CASEMAP:NONE{LF}_TEXT SEGMENT PARA PUBLIC 'CODE'{LF}ASSUME CS:_TEXT, DS:_TEXT, ES:_TEXT{LF}wincmd_seg_base:"
+            );
+        }
+    }
+}
+
+fn emit_x86_preamble(
+    out: &mut String,
+    module: &CanonicalModule,
+    target: TargetAssembler,
+    fasm_mode: FasmPeMode,
+) -> Result<(), ToolError> {
+    let span = SourceSpan::new(&module.file_path, 1, 1);
+    match (module.format, target) {
+        (BinaryFormat::Com | BinaryFormat::Bin16, TargetAssembler::Nasm) => {
+            emit_nasm_cpu(out, module.cpu);
+            let org = if module.format == BinaryFormat::Com {
+                "0x0100"
+            } else {
+                "0x0000"
+            };
+            let _ = writeln!(out, "BITS 16{LF}ORG {org}{LF}wincmd_seg_base:");
+        }
+        (BinaryFormat::Com | BinaryFormat::Bin16, TargetAssembler::Fasm) => {
+            let hdr = if module.format == BinaryFormat::Com {
+                "format binary as 'com'"
+            } else {
+                "format binary"
+            };
+            let org = if module.format == BinaryFormat::Com {
+                "0x0100"
+            } else {
+                "0x0000"
+            };
+            let _ = writeln!(out, "{hdr}{LF}use16{LF}org {org}{LF}wincmd_seg_base:");
+        }
+        (BinaryFormat::Com | BinaryFormat::Bin16, TargetAssembler::Jwasm) => {
+            emit_jwasm_cpu(out, module.cpu);
+            let org = if module.format == BinaryFormat::Com {
+                "0100h"
+            } else {
+                "0000h"
+            };
+            let _ = writeln!(
+                out,
+                "OPTION CASEMAP:NONE{LF}_TEXT SEGMENT PARA PUBLIC 'CODE'{LF}ASSUME CS:_TEXT, DS:_TEXT, ES:_TEXT, SS:_TEXT{LF}ORG {org}{LF}wincmd_seg_base:"
+            );
+        }
+        (BinaryFormat::Com3Part, TargetAssembler::Nasm) => {
+            emit_nasm_cpu(out, module.cpu);
+            let _ = writeln!(out, "BITS 16");
+        }
+        (BinaryFormat::Com3Part, TargetAssembler::Fasm) => {
+            let _ = writeln!(out, "format binary as 'com'{LF}use16");
+        }
+        (BinaryFormat::Com3Part, TargetAssembler::Jwasm) => {
+            emit_jwasm_cpu(out, module.cpu);
+            let _ = writeln!(out, "OPTION CASEMAP:NONE");
+        }
+        (BinaryFormat::Mz16, _) => emit_mz16_preamble(out, module, target),
+        (BinaryFormat::Coff32, _) => emit_coff32_preamble(out, module, target, fasm_mode),
+        (BinaryFormat::Coff64, TargetAssembler::Nasm) => {
+            let _ = writeln!(
+                out,
+                "CPU X64{LF}BITS 64{LF}DEFAULT REL{LF}GLOBAL @feat.00{LF}@feat.00 equ 0x2000{LF}GLOBAL _load_config_used{LF}GLOBAL __wincmd_cfg_nop"
+            );
+        }
+        (BinaryFormat::Coff64, TargetAssembler::Fasm) if fasm_mode == FasmPeMode::Coff64 => {
+            let _ = writeln!(
+                out,
+                "format MS64 COFF{LF}@feat_val = 0x2000{LF}public @feat_val as {SQUOTE}@feat.00{SQUOTE}{LF}public _load_config_used{LF}public __wincmd_cfg_nop{LF}extrn {SQUOTE}__guard_fids_table{SQUOTE} as __guard_fids_table:byte{LF}extrn {SQUOTE}__guard_fids_count{SQUOTE} as __guard_fids_count:byte{LF}extrn {SQUOTE}__guard_flags{SQUOTE} as __guard_flags:dword"
+            );
+        }
+        (BinaryFormat::Coff64, TargetAssembler::Fasm) => {
+            let _ = writeln!(
+                out,
+                "format PE64 console 5.02 NX at 140000000h{LF}stack 1048576, 65536"
+            );
+            if let Some(ent) = find_entry_or_global(module, false) {
+                let _ = writeln!(out, "entry {ent}");
+            }
+        }
+        (BinaryFormat::Coff64, TargetAssembler::Jwasm) => {
+            let _ = writeln!(
+                out,
+                ".x64{LF}OPTION CASEMAP:NONE{LF}PUBLIC _load_config_used{LF}PUBLIC __wincmd_cfg_nop{LF}EXTRN __guard_fids_table:BYTE{LF}EXTRN __guard_fids_count:ABS{LF}EXTRN __guard_flags:ABS"
+            );
+        }
+        _ => {
+            return Err(ToolError::Lowering {
+                span,
+                assembler: target,
+                message: format!(
+                    "unsupported format `{:?}` for assembler `{target}`",
+                    module.format
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn find_entry_or_global(module: &CanonicalModule, reverse: bool) -> Option<&str> {
+    if let Some(ent) = module.entry.as_deref() {
+        return Some(ent);
+    }
+    if reverse {
+        for it in module.items.iter().rev() {
+            if let TopItem::Global { symbol, .. } = it {
+                return Some(symbol.as_str());
+            }
+        }
+    } else {
+        for it in &module.items {
+            if let TopItem::Global { symbol, .. } = it {
+                return Some(symbol.as_str());
+            }
+        }
+    }
+    None
+}
+
+fn emit_coff32_preamble(
+    out: &mut String,
+    module: &CanonicalModule,
+    target: TargetAssembler,
+    fasm_mode: FasmPeMode,
+) {
+    let safeseh = module.safeseh.as_deref();
+    match target {
+        TargetAssembler::Nasm => {
+            let _ = writeln!(out, "CPU 386{LF}BITS 32");
+            if let Some(seh) = safeseh {
+                let _ = writeln!(
+                    out,
+                    "GLOBAL __load_config_used{LF}EXTERN ___safe_se_handler_table{LF}EXTERN ___safe_se_handler_count{LF}safeseh {seh}"
+                );
+            }
+        }
+        TargetAssembler::Fasm if fasm_mode == FasmPeMode::DirectPe32 => {
+            let _ = writeln!(
+                out,
+                "format PE console 3.10 NX at 400000h{LF}stack 1048576, 65536"
+            );
+            if let Some(ent) = find_entry_or_global(module, true) {
+                let _ = writeln!(out, "entry {ent}");
+            }
+        }
+        TargetAssembler::Fasm => {
+            let _ = writeln!(out, "format MS COFF");
+            if let Some(seh) = safeseh {
+                let _ = writeln!(
+                    out,
+                    "@feat_val = 1{LF}public @feat_val as {SQUOTE}@feat.00{SQUOTE}{LF}public {seh}{LF}public __load_config_used{LF}extrn {SQUOTE}___safe_se_handler_table{SQUOTE} as ___safe_se_handler_table:dword{LF}extrn {SQUOTE}___safe_se_handler_count{SQUOTE} as ___safe_se_handler_count:dword"
+                );
+            }
+        }
+        _ => {
+            let _ = writeln!(
+                out,
+                ".386{LF}.MODEL FLAT, SYSCALL{LF}OPTION CASEMAP:NONE{LF}ASSUME FS:NOTHING"
+            );
+            if let Some(seh) = safeseh {
+                let _ = writeln!(
+                    out,
+                    "PUBLIC __load_config_used{LF}EXTRN ___safe_se_handler_table:DWORD{LF}EXTRN ___safe_se_handler_count:ABS{LF}{seh} PROTO{LF}.SAFESEH {seh}"
+                );
+            }
+        }
+    }
+}
+
+fn emit_arm_preamble(
+    out: &mut String,
+    module: &CanonicalModule,
+    target: TargetAssembler,
+) -> Result<(), ToolError> {
+    let span = SourceSpan::new(&module.file_path, 1, 1);
+    match (module.format, target) {
+        (BinaryFormat::ArmV4Pe, TargetAssembler::FasmArm) => {
+            emit_fasmarm_pe32_header(out, module, false);
+        }
+        (BinaryFormat::ArmV4Pe, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(out, ".syntax unified{LF}.arm");
+        }
+        (BinaryFormat::ArmV4Pe, TargetAssembler::ArmAsm) => {
+            let _ = writeln!(out, "    ARM");
+        }
+        (BinaryFormat::ArmV7Pe, TargetAssembler::FasmArm) => {
+            emit_fasmarm_pe32_header(out, module, true);
+        }
+        (BinaryFormat::ArmV7Pe, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(
+                out,
+                r#".syntax unified{LF}.thumb{LF}.set __WINCMD_THUMB2, 1{LF}.global "@feat.00"{LF}.set "@feat.00", 0x0800{LF}.global _load_config_used{LF}.global __wincmd_cfg_nop{LF}.extern __guard_fids_table{LF}.extern __guard_fids_count{LF}.extern __guard_flags"#
+            );
+        }
+        (BinaryFormat::ArmV7Pe, TargetAssembler::ArmAsm) => {
+            let _ = writeln!(out, "    THUMB");
+        }
+        (BinaryFormat::Arm64Pe, TargetAssembler::FasmArm) => {
+            let _ = writeln!(
+                out,
+                "format PE64 console 10.0 NX at 140000000h{LF}stack 1048576, 65536"
+            );
+            if let Some(ent) = &module.entry {
+                let _ = writeln!(out, "entry {ent}");
+            }
+            let _ = writeln!(out, "processor CPU64_V8");
+        }
+        (BinaryFormat::Arm64Pe, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(
+                out,
+                r#".global "@feat.00"{LF}.set "@feat.00", 0x0800{LF}.global _load_config_used{LF}.global __wincmd_cfg_nop{LF}.extern __guard_fids_table{LF}.extern __guard_fids_count{LF}.extern __guard_flags"#
+            );
+        }
+        (BinaryFormat::Arm64Pe, TargetAssembler::ArmAsm) => {}
+        _ => {
+            return Err(ToolError::Lowering {
+                span,
+                assembler: target,
+                message: format!(
+                    "unsupported format `{:?}` for assembler `{target}`",
+                    module.format
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn collect_pe_imp_names(module: &CanonicalModule) -> Vec<&str> {
+    module
+        .items
+        .iter()
+        .filter_map(|it| {
+            if let TopItem::Extern { symbol, .. } = it {
+                symbol.strip_prefix("__imp_")
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn collect_coff64_gfids(module: &CanonicalModule) -> Vec<&str> {
+    module
+        .items
+        .iter()
+        .filter_map(|it| {
+            if let TopItem::Global { symbol, .. } = it {
+                Some(symbol.as_str())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn emit_coff32_load_config(
+    out: &mut String,
+    seh: &str,
+    target: TargetAssembler,
+    fasm_mode: FasmPeMode,
+) {
+    match target {
+        TargetAssembler::Fasm if fasm_mode == FasmPeMode::DirectPe32 => {
+            let _ = writeln!(
+                out,
+                "data 10{LF}__load_config_used:{LF}    dd 72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}    dd ___safe_se_handler_table, 1{LF}end data{LF}align 4{LF}___safe_se_handler_table:{LF}    dd rva {seh}"
+            );
+        }
+        TargetAssembler::Nasm | TargetAssembler::Fasm => {
+            let _ = writeln!(
+                out,
+                "__load_config_used:{LF}    dd 72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}    dd ___safe_se_handler_table, ___safe_se_handler_count"
+            );
+        }
+        TargetAssembler::Jwasm => {
+            let _ = writeln!(
+                out,
+                "__load_config_used DD 72, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, OFFSET ___safe_se_handler_table, ___safe_se_handler_count"
+            );
+        }
+        _ => {}
+    }
+}
+
+fn emit_coff64_cfg_nop(out: &mut String, target: TargetAssembler) {
+    match target {
+        TargetAssembler::Nasm | TargetAssembler::Fasm => {
+            let _ = writeln!(
+                out,
+                "__chkstk:{LF}    push rcx{LF}    push rax{LF}    lea rcx, [rsp + 24]{LF}__chkstk_lp:{LF}    cmp rax, 0x1000{LF}    jb __chkstk_tail{LF}    sub rcx, 0x1000{LF}    test byte [rcx], cl{LF}    sub rax, 0x1000{LF}    jmp __chkstk_lp{LF}__chkstk_tail:{LF}    sub rcx, rax{LF}    test byte [rcx], cl{LF}    pop rax{LF}    pop rcx{LF}    ret{LF}__wincmd_cfg_nop:{LF}    db 0xF3, 0x0F, 0x1E, 0xFA{LF}    ret"
+            );
+        }
+        TargetAssembler::Jwasm => {
+            let _ = writeln!(
+                out,
+                "__chkstk PROC{LF}    push rcx{LF}    push rax{LF}    lea rcx, [rsp + 24]{LF}__chkstk_lp:{LF}    cmp rax, 01000h{LF}    jb __chkstk_tail{LF}    sub rcx, 01000h{LF}    test BYTE PTR [rcx], cl{LF}    sub rax, 01000h{LF}    jmp __chkstk_lp{LF}__chkstk_tail:{LF}    sub rcx, rax{LF}    test BYTE PTR [rcx], cl{LF}    pop rax{LF}    pop rcx{LF}    ret{LF}__chkstk ENDP{LF}__wincmd_cfg_nop PROC{LF}    DB 0F3h, 0Fh, 1Eh, 0FAh{LF}    ret{LF}__wincmd_cfg_nop ENDP"
+            );
+        }
+        TargetAssembler::FasmArm | TargetAssembler::LlvmMc | TargetAssembler::ArmAsm => {}
+    }
+}
+
+fn emit_coff64_load_config(
+    out: &mut String,
+    module: &CanonicalModule,
+    target: TargetAssembler,
+    fasm_mode: FasmPeMode,
+) {
+    let globals = collect_coff64_gfids(module);
+    let gfids_cnt = globals.len() + 1;
+    match target {
+        TargetAssembler::Nasm => {
+            let _ = writeln!(
+                out,
+                "_load_config_used:{LF}    dd 256, 0, 0, 0, 0, 0{LF}    dq 0, 0, 0, 0, 0, 0{LF}    dd 0, 0{LF}    dq 0, 0, 0, 0{LF}    dq __wincmd_cfg_nop_ptr{LF}    dq 0{LF}    dq __wincmd_gfids_table{LF}    dq {gfids_cnt}{LF}    dd 0x00000500, 0, 0, 0{LF}    dq 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}__wincmd_cfg_nop_ptr:{LF}    dq __wincmd_cfg_nop{LF}    align 4, db 0{LF}__wincmd_gfids_table:"
+            );
+            for sym in globals
+                .iter()
+                .copied()
+                .chain(std::iter::once("__wincmd_cfg_nop"))
+            {
+                let _ = writeln!(out, "    dd {sym} wrt ..imagebase");
+            }
+        }
+        TargetAssembler::Fasm if fasm_mode == FasmPeMode::Coff64 => {
+            let _ = writeln!(
+                out,
+                "section {SQUOTE}.rdata{SQUOTE} data readable align 8{LF}_load_config_used:{LF}    dd 256, 0, 0, 0, 0, 0{LF}    dq 0, 0, 0, 0, 0, 0{LF}    dd 0, 0{LF}    dq 0, 0, 0, 0{LF}    dq __wincmd_cfg_nop_ptr{LF}    dq 0{LF}    dq __guard_fids_table{LF}    dq __guard_fids_count{LF}    dd __guard_flags{LF}    dd 0, 0, 0{LF}    dq 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}__wincmd_cfg_nop_ptr:{LF}    dq __wincmd_cfg_nop"
+            );
+        }
+        TargetAssembler::Fasm => {
+            let _ = writeln!(
+                out,
+                "data 10{LF}_load_config_used:{LF}    dd 256, 0, 0, 0, 0, 0{LF}    dq 0, 0, 0, 0, 0, 0{LF}    dd 0, 0{LF}    dq 0, 0, 0, 0{LF}    dq __wincmd_cfg_nop_ptr{LF}    dq 0{LF}    dq __wincmd_gfids_table{LF}    dq {gfids_cnt}{LF}    dd 0x00000500, 0, 0, 0{LF}    dq 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}end data{LF}__wincmd_cfg_nop_ptr dq __wincmd_cfg_nop{LF}align 4{LF}__wincmd_gfids_table:"
+            );
+            let mut prev: Option<&str> = None;
+            for sym in globals
+                .iter()
+                .copied()
+                .chain(std::iter::once("__wincmd_cfg_nop"))
+            {
+                let _ = writeln!(out, "    dd rva {sym}");
+                if let Some(p) = prev {
+                    let _ = writeln!(out, "    assert rva {p} < rva {sym}");
+                }
+                prev = Some(sym);
+            }
+        }
+        TargetAssembler::Jwasm => {
+            let _ = writeln!(
+                out,
+                "_load_config_used DD 256, 0, 0, 0, 0, 0{LF}    DQ 0, 0, 0, 0, 0, 0{LF}    DD 0, 0{LF}    DQ 0, 0, 0, 0{LF}    DQ __wincmd_cfg_nop_ptr{LF}    DQ 0{LF}    DQ OFFSET __guard_fids_table{LF}    DQ __guard_fids_count{LF}    DD __guard_flags{LF}    DD 0, 0, 0{LF}    DQ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}__wincmd_cfg_nop_ptr DQ __wincmd_cfg_nop"
+            );
+        }
+        TargetAssembler::FasmArm | TargetAssembler::LlvmMc | TargetAssembler::ArmAsm => {}
+    }
+}
+
+fn emit_fasm_pe64_rsrc_and_reloc(out: &mut String) {
+    let _ = writeln!(
+        out,
+        "section {SQUOTE}.rsrc{SQUOTE} resource data readable{LF}    dd 0, 0, 0{LF}    dw 0, 1{LF}    dd 24, 0x80000018{LF}    dd 0, 0, 0{LF}    dw 0, 1{LF}    dd 1, 0x80000030{LF}    dd 0, 0, 0{LF}    dw 0, 1{LF}    dd 0x0409, 0x00000048{LF}    dd rva __wincmd_manifest_xml, __wincmd_manifest_end - __wincmd_manifest_xml, 65001, 0{LF}__wincmd_manifest_xml:{LF}    db {SQUOTE}{WIN_MANIFEST_XML}{SQUOTE}{LF}__wincmd_manifest_end:{LF}section {SQUOTE}.reloc{SQUOTE} fixups data readable discardable"
+    );
+}
+
+fn emit_arm_cfg_and_chkstk(out: &mut String, fmt: BinaryFormat, target: TargetAssembler) {
+    match (fmt, target) {
+        (BinaryFormat::ArmV7Pe, TargetAssembler::FasmArm) => {
+            let _ = writeln!(
+                out,
+                "__chkstk:{LF}    push {{r5, r6}}{LF}    lsl r5, r4, #2{LF}    mov r6, sp{LF}    add r6, r6, #8{LF}__chkstk_lp:{LF}    cmp r5, #0x1000{LF}    bcc __chkstk_tail{LF}    sub r6, r6, #0x1000{LF}    ldr r12, [r6]{LF}    sub r5, r5, #0x1000{LF}    b __chkstk_lp{LF}__chkstk_tail:{LF}    sub r6, r6, r5{LF}    ldr r12, [r6]{LF}    pop {{r5, r6}}{LF}    bx lr{LF}__chkstk__end:{LF}__wincmd_cfg_nop:{LF}    bx lr{LF}__wincmd_cfg_nop__end:"
+            );
+        }
+        (BinaryFormat::ArmV7Pe, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(
+                out,
+                ".global __chkstk{LF}.thumb_func{LF}__chkstk:{LF}    push {{r5, r6}}{LF}    lsl r5, r4, #2{LF}    mov r6, sp{LF}    add r6, r6, #8{LF}.L__chkstk_lp:{LF}    cmp r5, #0x1000{LF}    bcc .L__chkstk_tail{LF}    sub r6, r6, #0x1000{LF}    ldr r12, [r6]{LF}    sub r5, r5, #0x1000{LF}    b .L__chkstk_lp{LF}.L__chkstk_tail:{LF}    sub r6, r6, r5{LF}    ldr r12, [r6]{LF}    pop {{r5, r6}}{LF}    bx lr{LF}.L__chkstk__end:{LF}.thumb_func{LF}__wincmd_cfg_nop:{LF}    bx lr{LF}.L__wincmd_cfg_nop__end:"
+            );
+        }
+        (BinaryFormat::Arm64Pe, TargetAssembler::FasmArm) => {
+            let _ = writeln!(
+                out,
+                "__chkstk:{LF}    lsl x16, x15, #4{LF}    mov x17, sp{LF}__chkstk_lp:{LF}    cmp x16, #0x1000{LF}    b.lo __chkstk_tail{LF}    sub x17, x17, #0x1000{LF}    ldr wzr, [x17]{LF}    sub x16, x16, #0x1000{LF}    b __chkstk_lp{LF}__chkstk_tail:{LF}    sub x17, x17, x16{LF}    ldr wzr, [x17]{LF}    ret{LF}__chkstk__end:{LF}__wincmd_cfg_nop:{LF}    hint #34{LF}    ret{LF}__wincmd_cfg_nop__end:"
+            );
+        }
+        (BinaryFormat::Arm64Pe, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(
+                out,
+                ".global __chkstk{LF}__chkstk:{LF}    lsl x16, x15, #4{LF}    mov x17, sp{LF}.L__chkstk_lp:{LF}    cmp x16, #0x1000{LF}    b.lo .L__chkstk_tail{LF}    sub x17, x17, #0x1000{LF}    ldr wzr, [x17]{LF}    sub x16, x16, #0x1000{LF}    b .L__chkstk_lp{LF}.L__chkstk_tail:{LF}    sub x17, x17, x16{LF}    ldr wzr, [x17]{LF}    ret{LF}.L__chkstk__end:{LF}__wincmd_cfg_nop:{LF}    hint #34{LF}    ret{LF}.L__wincmd_cfg_nop__end:"
+            );
+        }
+        _ => {}
+    }
+}
+
+fn emit_arm_load_config(out: &mut String, module: &CanonicalModule, target: TargetAssembler) {
+    let globals = collect_coff64_gfids(module);
+    let gfids_cnt = globals.len() + 1;
+    match (module.format, target) {
+        (BinaryFormat::ArmV7Pe, TargetAssembler::FasmArm) => {
+            let _ = writeln!(
+                out,
+                "align 4{LF}__armnt_loadcfg_rva = $ - 0x00400000{LF}_load_config_used:{LF}    dw 160{LF}    times 17 dw 0{LF}    dw __wincmd_cfg_nop_ptr{LF}    dw 0{LF}    dw __wincmd_gfids_table{LF}    dw {gfids_cnt}{LF}    dw 0x00000500{LF}    times 17 dw 0{LF}__wincmd_cfg_nop_ptr:{LF}    dw (__wincmd_cfg_nop or 1){LF}__wincmd_gfids_table:"
+            );
+            for sym in globals
+                .iter()
+                .copied()
+                .chain(std::iter::once("__wincmd_cfg_nop"))
+            {
+                let _ = writeln!(out, "    dw (({sym} - 0x00400000) and 0xFFFFFFFE)");
+            }
+        }
+        (BinaryFormat::ArmV7Pe, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(
+                out,
+                ".p2align 2{LF}_load_config_used:{LF}    .long 160{LF}    .long 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}    .long __wincmd_cfg_nop_ptr{LF}    .long 0{LF}    .long __guard_fids_table{LF}    .long __guard_fids_count{LF}    .long __guard_flags{LF}    .long 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}__wincmd_cfg_nop_ptr:{LF}    .long __wincmd_cfg_nop"
+            );
+            emit_llvm_gfids_section(out, &globals, BinaryFormat::ArmV7Pe);
+        }
+        (BinaryFormat::Arm64Pe, TargetAssembler::FasmArm) => {
+            let _ = writeln!(
+                out,
+                "align 8{LF}data 10{LF}_load_config_used:{LF}    dw 256, 0, 0, 0, 0, 0{LF}    dd 0, 0, 0, 0, 0, 0{LF}    dw 0, 0{LF}    dd 0, __wincmd_gs_cookie, 0, 0{LF}    dd __wincmd_cfg_nop_ptr{LF}    dd 0{LF}    dd __wincmd_gfids_table{LF}    dd {gfids_cnt}{LF}    dw 0x00000500, 0, 0, 0{LF}    dd 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}end data{LF}__wincmd_cfg_nop_ptr dd __wincmd_cfg_nop{LF}align 4{LF}__wincmd_gfids_table:"
+            );
+            for sym in globals
+                .iter()
+                .copied()
+                .chain(std::iter::once("__wincmd_cfg_nop"))
+            {
+                let _ = writeln!(out, "    dw rva {sym}");
+            }
+        }
+        (BinaryFormat::Arm64Pe, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(
+                out,
+                ".p2align 3{LF}_load_config_used:{LF}    .long 256, 0, 0, 0, 0, 0{LF}    .quad 0, 0, 0, 0, 0, 0{LF}    .long 0, 0{LF}    .quad 0, __wincmd_gs_cookie, 0, 0{LF}    .quad __wincmd_cfg_nop_ptr{LF}    .quad 0{LF}    .quad __guard_fids_table{LF}    .quad __guard_fids_count{LF}    .long __guard_flags, 0, 0, 0{LF}    .quad 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0{LF}__wincmd_cfg_nop_ptr:{LF}    .quad __wincmd_cfg_nop"
+            );
+            emit_llvm_gfids_section(out, &globals, BinaryFormat::Arm64Pe);
+        }
+        _ => {}
+    }
+}
+
+fn emit_llvm_gfids_section(out: &mut String, globals: &[&str], fmt: BinaryFormat) {
+    for sym in globals
+        .iter()
+        .copied()
+        .chain(std::iter::once("__wincmd_cfg_nop"))
+    {
+        let _ = writeln!(out, ".def {sym}; .scl 2; .type 32; .endef");
+    }
+    let _ = writeln!(out, r#".section .gfids$y,"dr""#);
+    for sym in globals
+        .iter()
+        .copied()
+        .chain(std::iter::once("__wincmd_cfg_nop"))
+    {
+        let _ = writeln!(out, "    .symidx {sym}");
+    }
+    emit_standard_section(out, fmt, SectionKind::Rdata, TargetAssembler::LlvmMc);
+}
+
+fn emit_arm64_gs_cookie(out: &mut String, target: TargetAssembler) {
+    match target {
+        TargetAssembler::FasmArm => {
+            let _ = writeln!(out, "align 8{LF}__wincmd_gs_cookie dd 0x00002B992DDFA232");
+        }
+        TargetAssembler::LlvmMc => {
+            let _ = writeln!(
+                out,
+                ".p2align 3{LF}__wincmd_gs_cookie:{LF}    .quad 0x00002B992DDFA232"
+            );
+        }
+        _ => {}
+    }
+}
+
+fn emit_fasmarm_pe32_header(out: &mut String, module: &CanonicalModule, is_v7: bool) {
+    let mut user_secs: Vec<SectionKind> = module
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            TopItem::Section { kind, .. } => Some(*kind),
+            _ => None,
+        })
+        .collect();
+    if user_secs.is_empty() {
+        user_secs.push(SectionKind::Text);
+    }
+    let need_synth_rdata = is_v7 && !user_secs.contains(&SectionKind::Rdata);
+    let has_imps = !collect_pe_imp_names(module).is_empty();
+    let synth_cnt =
+        usize::from(need_synth_rdata) + usize::from(has_imps) + 1 + if is_v7 { 2 } else { 0 };
+    let nsec = user_secs.len() + synth_cnt;
+
+    let (base, mach, os_maj, os_min, subsys, dll_chars) = if is_v7 {
+        ("0x00400000", "0x01C4", 6, 2, 3, "0x4140")
+    } else {
+        ("0x00010000", "0x01C0", 4, 0, 9, "0x0000")
+    };
+    let entry_expr = match module.entry.as_deref() {
+        None => String::from(if is_v7 { "0x1001" } else { "0x1000" }),
+        Some(ent) if is_v7 => format!("((__armnt_text_rva + ({ent} - __armnt_text_base)) or 1)"),
+        Some(ent) => format!("(__armnt_text_rva + ({ent} - __armnt_text_base))"),
+    };
+    let code_rsize_expr = user_secs
+        .iter()
+        .position(|k| *k == SectionKind::Text)
+        .map_or_else(|| String::from("0"), |i| format!("__armnt_sec_{i}_rsize"));
+
+    let _ = writeln!(out, "format binary as 'exe'{LF}org {base}");
+    if is_v7 {
+        let _ = writeln!(
+            out,
+            "__WINCMD_THUMB2 = 1{LF}code16{LF}processor CPU32_V1 + CPU32_V2 + CPU32_A + CPU32_V3 + CPU32_M + CPU32_V4 + CPU32_V4T + CPU32_V5 + CPU32_V5T + CPU32_E + CPU32_V6 + CPU32_V6T + CPU32_K + CPU32_6M + CPU32_7M + CPU32_T2 + CPU32_V7 + CPU32_MP + CPU32_SYNC + CPU32_DIV"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "code32{LF}processor CPU32_V1 + CPU32_V2 + CPU32_V3 + CPU32_M + CPU32_V4 + CPU32_V4T"
+        );
+    }
+    let _ = writeln!(
+        out,
+        "dh 0x5A4D{LF}times 29 dh 0{LF}dw 0x00000040{LF}db 'PE', 0, 0{LF}dh {mach}, {nsec}{LF}dw 0, 0, 0{LF}dh 0x00E0, 0x0102"
+    );
+    let _ = writeln!(
+        out,
+        "dh 0x010B{LF}db 14, 0{LF}dw {code_rsize_expr}, 0, 0, {entry_expr}, 0x1000, 0x2000, {base}, 0x1000, 0x0200"
+    );
+    let _ = writeln!(
+        out,
+        "dh {os_maj}, {os_min}, 0, 0, {os_maj}, {os_min}{LF}dw 0, __armnt_image_size, 0x0400, 0{LF}dh {subsys}, {dll_chars}{LF}dw 0x100000, 0x10000, 0x100000, 0x4000, 0, 16"
+    );
+    emit_fasmarm_pe32_datadirs_and_sechdrs(out, &user_secs, need_synth_rdata, has_imps, is_v7);
+}
+
+fn emit_fasmarm_pe32_datadirs_and_sechdrs(
+    out: &mut String,
+    user_secs: &[SectionKind],
+    need_synth_rdata: bool,
+    has_imps: bool,
+    is_v7: bool,
+) {
+    let imp_dd = if has_imps {
+        "__armnt_idata_rva, __armnt_idata_vsize"
+    } else {
+        "0, 0"
+    };
+    let rsrc_dd = if is_v7 {
+        "__armnt_rsrc_rva, __armnt_rsrc_vsize"
+    } else {
+        "0, 0"
+    };
+    let reloc_dd = if is_v7 {
+        "__armnt_reloc_rva, __armnt_reloc_vsize"
+    } else {
+        "0, 0"
+    };
+    let lcfg_dd = if is_v7 {
+        "__armnt_loadcfg_rva, 160"
+    } else {
+        "0, 0"
+    };
+    let _ = writeln!(
+        out,
+        "dw 0, 0, {imp_dd}, {rsrc_dd}, __armnt_pdata_rva, __armnt_pdata_vsize, 0, 0, {reloc_dd}"
+    );
+    let _ = writeln!(
+        out,
+        "dw 0, 0, 0, 0, 0, 0, 0, 0, {lcfg_dd}, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0"
+    );
+
+    let mut idx = 0_usize;
+    for kind in user_secs {
+        emit_fasmarm_pe32_sechdr_row(out, idx, *kind);
+        idx += 1;
+    }
+    if need_synth_rdata {
+        emit_fasmarm_pe32_sechdr_row(out, idx, SectionKind::Rdata);
+        idx += 1;
+    }
+    if has_imps {
+        emit_fasmarm_pe32_named_sechdr(out, idx, "'.idata', 0, 0", "0xC0000040");
+        idx += 1;
+    }
+    emit_fasmarm_pe32_named_sechdr(out, idx, "'.pdata', 0, 0", "0x40000040");
+    idx += 1;
+    if is_v7 {
+        emit_fasmarm_pe32_named_sechdr(out, idx, "'.rsrc', 0, 0, 0", "0x40000040");
+        idx += 1;
+        emit_fasmarm_pe32_named_sechdr(out, idx, "'.reloc', 0, 0", "0x42000040");
+    }
+}
+
+fn emit_fasmarm_pe32_sechdr_row(out: &mut String, idx: usize, kind: SectionKind) {
+    if kind == SectionKind::Bss {
+        let _ = writeln!(
+            out,
+            "db '.bss', 0, 0, 0, 0{LF}dw __armnt_sec_{idx}_vsize, __armnt_sec_{idx}_rva, 0, 0, 0, 0{LF}dh 0, 0{LF}dw 0xC0000080"
+        );
+        return;
+    }
+    let (name8, chars) = match kind {
+        SectionKind::Text => ("'.text', 0, 0, 0", "0x60000020"),
+        SectionKind::Rdata => ("'.rdata', 0, 0", "0x40000040"),
+        SectionKind::Data => ("'.data', 0, 0, 0", "0xC0000040"),
+        _ => ("'.sec', 0, 0, 0, 0", "0x40000040"),
+    };
+    emit_fasmarm_pe32_named_sechdr(out, idx, name8, chars);
+}
+
+fn emit_fasmarm_pe32_named_sechdr(out: &mut String, idx: usize, name8: &str, chars: &str) {
+    let _ = writeln!(
+        out,
+        "db {name8}{LF}dw __armnt_sec_{idx}_vsize, __armnt_sec_{idx}_rva, __armnt_sec_{idx}_rsize, __armnt_sec_{idx}_fptr, 0, 0{LF}dh 0, 0{LF}dw {chars}"
+    );
+}
+
+fn open_fasmarm_pe32_section(
+    out: &mut String,
+    fmt: BinaryFormat,
+    kind: SectionKind,
+    idx: usize,
+    base: &str,
+) {
+    if idx == 0 {
+        let _ = writeln!(
+            out,
+            "times (0x0400 - ($ - $$)) db 0{LF}__armnt_sec_0_rva = 0x1000{LF}__armnt_sec_0_fptr = 0x0400"
+        );
+    } else {
+        let prev = idx - 1;
+        let _ = writeln!(
+            out,
+            "__armnt_sec_{idx}_rva = __armnt_sec_{prev}_rva + __armnt_sec_{prev}_vspan{LF}__armnt_sec_{idx}_fptr = __armnt_sec_{prev}_fptr + __armnt_sec_{prev}_rsize"
+        );
+    }
+    if kind == SectionKind::Bss {
+        let _ = writeln!(
+            out,
+            "virtual at {base} + __armnt_sec_{idx}_rva{LF}__armnt_sec_{idx}_start:"
+        );
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "org {base} + __armnt_sec_{idx}_rva{LF}__armnt_sec_{idx}_start:"
+    );
+    if kind == SectionKind::Text {
+        let mode = if fmt == BinaryFormat::ArmV7Pe {
+            "thumb"
+        } else {
+            "code32"
+        };
+        let _ = writeln!(
+            out,
+            "__armnt_text_rva = __armnt_sec_{idx}_rva{LF}__armnt_text_base:{LF}{mode}"
+        );
+    }
+}
+
+fn close_fasmarm_pe32_section(out: &mut String, idx: usize, kind: SectionKind) {
+    let _ = writeln!(out, "__armnt_sec_{idx}_vsize = $ - __armnt_sec_{idx}_start");
+    let _ = writeln!(
+        out,
+        "if __armnt_sec_{idx}_vsize = 0{LF}    __armnt_sec_{idx}_vspan = 0x1000{LF}else{LF}    __armnt_sec_{idx}_vspan = (__armnt_sec_{idx}_vsize + 0x0FFF) and 0xFFFFF000{LF}end if"
+    );
+    if kind == SectionKind::Bss {
+        let _ = writeln!(out, "end virtual{LF}__armnt_sec_{idx}_rsize = 0");
+    } else {
+        let _ = writeln!(
+            out,
+            "times ((512 - (__armnt_sec_{idx}_vsize mod 512)) mod 512) db 0{LF}__armnt_sec_{idx}_rsize = $ - __armnt_sec_{idx}_start"
+        );
+    }
+}
+
+fn finalize_arm32_pe_sections(
+    out: &mut String,
+    module: &CanonicalModule,
+    state: &mut SectionState,
+    arm_procs: &[(String, u32, Vec<String>)],
+    target: TargetAssembler,
+) {
+    let fmt = module.format;
+    let is_v7 = fmt == BinaryFormat::ArmV7Pe;
+    if target == TargetAssembler::LlvmMc {
+        if is_v7 {
+            if !state.emitted_cfg_nop {
+                emit_standard_section(out, fmt, SectionKind::Text, target);
+                emit_arm_cfg_and_chkstk(out, fmt, target);
+                state.emitted_cfg_nop = true;
+            }
+            if !state.emitted_load_config {
+                emit_standard_section(out, fmt, SectionKind::Rdata, target);
+                emit_arm_load_config(out, module, target);
+                state.emitted_load_config = true;
+            }
+            emit_llvm_arm_pdata(out, arm_procs, true);
+        }
+        return;
+    }
+    if target != TargetAssembler::FasmArm {
+        return;
+    }
+    let base = if is_v7 { "0x00400000" } else { "0x00010000" };
+    if state.armnt_idx == 0 {
+        open_fasmarm_pe32_section(out, fmt, SectionKind::Text, 0, base);
+        if is_v7 {
+            emit_arm_cfg_and_chkstk(out, fmt, target);
+            state.emitted_cfg_nop = true;
+        }
+        state.armnt_prev_kind = Some(SectionKind::Text);
+        state.armnt_idx = 1;
+    }
+    if is_v7 && !state.emitted_load_config {
+        close_fasmarm_pe32_section(
+            out,
+            state.armnt_idx - 1,
+            state.armnt_prev_kind.unwrap_or(SectionKind::Text),
+        );
+        open_fasmarm_pe32_section(out, fmt, SectionKind::Rdata, state.armnt_idx, base);
+        emit_arm_load_config(out, module, target);
+        state.emitted_load_config = true;
+        state.armnt_prev_kind = Some(SectionKind::Rdata);
+        state.armnt_idx += 1;
+    }
+    emit_fasmarm_pe32_synth_tails(out, module, state, arm_procs, base, is_v7);
+}
+
+fn emit_fasmarm_pe32_synth_tails(
+    out: &mut String,
+    module: &CanonicalModule,
+    state: &mut SectionState,
+    arm_procs: &[(String, u32, Vec<String>)],
+    base: &str,
+    is_v7: bool,
+) {
+    let imps = collect_pe_imp_names(module);
+    if !imps.is_empty() {
+        close_fasmarm_pe32_section(
+            out,
+            state.armnt_idx - 1,
+            state.armnt_prev_kind.unwrap_or(SectionKind::Text),
+        );
+        let idx = state.armnt_idx;
+        open_fasmarm_pe32_section(out, module.format, SectionKind::Data, idx, base);
+        let dll = if is_v7 { "KERNEL32.dll" } else { "COREDLL.dll" };
+        emit_fasmarm_pe32_idata_body(out, &imps, base, dll, idx);
+        state.armnt_prev_kind = Some(SectionKind::Data);
+        state.armnt_idx += 1;
+    }
+
+    close_fasmarm_pe32_section(
+        out,
+        state.armnt_idx - 1,
+        state.armnt_prev_kind.unwrap_or(SectionKind::Text),
+    );
+    let pidx = state.armnt_idx;
+    open_fasmarm_pe32_section(out, module.format, SectionKind::Rdata, pidx, base);
+    emit_fasmarm_pe32_pdata_body(out, arm_procs, pidx, is_v7);
+    state.armnt_prev_kind = Some(SectionKind::Rdata);
+    state.armnt_idx += 1;
+
+    close_fasmarm_pe32_section(out, state.armnt_idx - 1, SectionKind::Rdata);
+    if is_v7 {
+        let ridx = state.armnt_idx;
+        open_fasmarm_pe32_section(out, module.format, SectionKind::Rdata, ridx, base);
+        emit_fasmarm_pe32_rsrc_body(out, base, ridx);
+        close_fasmarm_pe32_section(out, ridx, SectionKind::Rdata);
+        state.armnt_idx += 1;
+
+        let xidx = state.armnt_idx;
+        open_fasmarm_pe32_section(out, module.format, SectionKind::Rdata, xidx, base);
+        let _ = writeln!(
+            out,
+            "__armnt_reloc_rva = __armnt_sec_{xidx}_rva{LF}    dw 0x1000, 8{LF}__armnt_reloc_vsize = 8"
+        );
+        close_fasmarm_pe32_section(out, xidx, SectionKind::Rdata);
+        state.armnt_prev_kind = None;
+        state.armnt_idx += 1;
+    } else {
+        state.armnt_prev_kind = None;
+    }
+    let last = state.armnt_idx - 1;
+    let _ = writeln!(
+        out,
+        "__armnt_image_size = __armnt_sec_{last}_rva + __armnt_sec_{last}_vspan"
+    );
+}
+
+fn emit_fasmarm_pe32_idata_body(
+    out: &mut String,
+    imps: &[&str],
+    base: &str,
+    dll: &str,
+    idx: usize,
+) {
+    let _ = writeln!(
+        out,
+        "__armnt_idata_rva = __armnt_sec_{idx}_rva{LF}    dw (__armnt_ilt - {base}), 0, 0, (__armnt_dll_name - {base}), (__armnt_iat - {base}){LF}    dw 0, 0, 0, 0, 0{LF}__armnt_ilt:"
+    );
+    for api in imps {
+        let _ = writeln!(out, "    dw (__armnt_hn_{api} - {base})");
+    }
+    let _ = writeln!(out, "    dw 0{LF}__armnt_iat:");
+    for api in imps {
+        let _ = writeln!(out, "__imp_{api}:{LF}    dw (__armnt_hn_{api} - {base})");
+    }
+    let _ = writeln!(out, "    dw 0{LF}__armnt_dll_name:{LF}    db '{dll}', 0");
+    for api in imps {
+        let _ = writeln!(
+            out,
+            "    align 2{LF}__armnt_hn_{api}:{LF}    dh 0{LF}    db '{api}', 0"
+        );
+    }
+    let _ = writeln!(out, "__armnt_idata_vsize = $ - __armnt_sec_{idx}_start");
+}
+
+fn emit_fasmarm_pe32_pdata_body(
+    out: &mut String,
+    arm_procs: &[(String, u32, Vec<String>)],
+    idx: usize,
+    is_v7: bool,
+) {
+    let _ = writeln!(out, "__armnt_pdata_rva = __armnt_sec_{idx}_rva");
+    for (name, _, _) in arm_procs {
+        if is_v7 {
+            let _ = writeln!(
+                out,
+                "    dw ((__armnt_text_rva + ({name} - __armnt_text_base)) or 1){LF}    dw (0x00004001 or (((({name}__end - {name}) / 2) and 0x7FF) shl 2))"
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "    dw (0x00010000 + __armnt_text_rva + ({name} - __armnt_text_base)){LF}    dw ((1 shl 30) or (((({name}__end - {name}) / 4) and 0x3FFFFF) shl 8) or 2)"
+            );
+        }
+    }
+    if is_v7 {
+        for sym in ["__chkstk", "__wincmd_cfg_nop"] {
+            let _ = writeln!(
+                out,
+                "    dw ((__armnt_text_rva + ({sym} - __armnt_text_base)) or 1){LF}    dw (0x00004001 or (((({sym}__end - {sym}) / 2) and 0x7FF) shl 2))"
+            );
+        }
+    } else if arm_procs.is_empty() {
+        let _ = writeln!(out, "    dw 0x00011000, 0x40000102");
+    }
+    let _ = writeln!(out, "__armnt_pdata_vsize = $ - __armnt_sec_{idx}_start");
+}
+
+fn emit_fasmarm_pe32_rsrc_body(out: &mut String, base: &str, idx: usize) {
+    let _ = writeln!(
+        out,
+        "__armnt_rsrc_rva = __armnt_sec_{idx}_rva{LF}    dw 0, 0, 0{LF}    dh 0, 1{LF}    dw 24, 0x80000018{LF}    dw 0, 0, 0{LF}    dh 0, 1{LF}    dw 1, 0x80000030{LF}    dw 0, 0, 0{LF}    dh 0, 1{LF}    dw 0x0409, 0x00000048{LF}    dw (__wincmd_manifest_xml - {base}), (__wincmd_manifest_end - __wincmd_manifest_xml), 65001, 0{LF}__wincmd_manifest_xml:{LF}    db {SQUOTE}{WIN_MANIFEST_XML}{SQUOTE}{LF}__wincmd_manifest_end:{LF}__armnt_rsrc_vsize = $ - __armnt_sec_{idx}_start"
+    );
+}
+
+fn emit_llvm_arm_pdata(
+    out: &mut String,
+    arm_procs: &[(String, u32, Vec<String>)],
+    is_v7: bool,
+) {
+    let _ = writeln!(out, r#".section .pdata,"dr""#);
+    let _ = writeln!(out, ".p2align 2");
+    if is_v7 {
+        for (name, _, _) in arm_procs {
+            let _ = writeln!(
+                out,
+                "    .rva {name}{LF}    .long (0x00004001 | ((((.L{name}__end - {name}) / 2) & 0x7FF) << 2))"
+            );
+        }
+        for sym in ["__chkstk", "__wincmd_cfg_nop"] {
+            let _ = writeln!(
+                out,
+                "    .rva {sym}{LF}    .long (0x00004001 | ((((.L{sym}__end - {sym}) / 2) & 0x7FF) << 2))"
+            );
+        }
+    } else {
+        for (name, _, _) in arm_procs {
+            let _ = writeln!(
+                out,
+                "    .rva {name}{LF}    .long (0x00000001 | ((((.L{name}__end - {name}) / 4) & 0x3FFFF) << 2))"
+            );
+        }
+        for sym in ["__chkstk", "__wincmd_cfg_nop"] {
+            let _ = writeln!(
+                out,
+                "    .rva {sym}{LF}    .long (0x00000001 | ((((.L{sym}__end - {sym}) / 4) & 0x3FFFF) << 2))"
+            );
+        }
+    }
+}
+
+fn finalize_arm64_pe_sections(
+    out: &mut String,
+    module: &CanonicalModule,
+    state: &mut SectionState,
+    arm_procs: &[(String, u32, Vec<String>)],
+    target: TargetAssembler,
+) {
+    if !matches!(target, TargetAssembler::FasmArm | TargetAssembler::LlvmMc) {
+        return;
+    }
+    if !state.emitted_cfg_nop {
+        emit_standard_section(out, BinaryFormat::Arm64Pe, SectionKind::Text, target);
+        emit_arm_cfg_and_chkstk(out, BinaryFormat::Arm64Pe, target);
+        state.emitted_cfg_nop = true;
+    }
+    if !state.emitted_load_config {
+        emit_standard_section(out, BinaryFormat::Arm64Pe, SectionKind::Rdata, target);
+        emit_arm_load_config(out, module, target);
+        state.emitted_load_config = true;
+    }
+    if !state.emitted_gs_cookie {
+        emit_standard_section(out, BinaryFormat::Arm64Pe, SectionKind::Data, target);
+        emit_arm64_gs_cookie(out, target);
+        state.emitted_gs_cookie = true;
+    }
+    if target == TargetAssembler::LlvmMc {
+        emit_llvm_arm_pdata(out, arm_procs, false);
+        return;
+    }
+    out.push_str("section '.pdata' data readable
+data 3
+");
+    for (name, _, _) in arm_procs {
+        let _ = writeln!(
+            out,
+            "    dw rva {name}{LF}    dw (0x00000001 or (((({name}__end - {name}) / 4) and 0x3FFFF) shl 2))"
+        );
+    }
+    for sym in ["__chkstk", "__wincmd_cfg_nop"] {
+        let _ = writeln!(
+            out,
+            "    dw rva {sym}{LF}    dw (0x00000001 or (((({sym}__end - {sym}) / 4) and 0x3FFFF) shl 2))"
+        );
+    }
+    out.push_str("end data
+");
+    emit_fasmarm_pe64_idata_and_rsrc(out, module);
+}
+
+fn emit_fasmarm_pe64_idata_and_rsrc(out: &mut String, module: &CanonicalModule) {
+    let imps = collect_pe_imp_names(module);
+    if !imps.is_empty() {
+        out.push_str("section '.idata' import data readable writeable
+");
+        out.push_str("    dw rva wincmd_k32_ilt, 0, 0, rva wincmd_k32_name, rva wincmd_k32_iat
+");
+        out.push_str("    dw 0, 0, 0, 0, 0
+wincmd_k32_ilt:
+");
+        for api in &imps {
+            let _ = writeln!(out, "    dd rva wincmd_hn_{api}");
+        }
+        out.push_str("    dd 0
+wincmd_k32_iat:
+");
+        for api in &imps {
+            let _ = writeln!(out, "__imp_{api} dd rva wincmd_hn_{api}");
+        }
+        out.push_str("    dd 0
+wincmd_k32_name db 'KERNEL32.dll', 0
+");
+        for api in &imps {
+            let _ = writeln!(
+                out,
+                "    align 2{LF}wincmd_hn_{api}:{LF}    dh 0{LF}    db '{api}', 0"
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "section {SQUOTE}.rsrc{SQUOTE} resource data readable{LF}    dw 0, 0, 0{LF}    dh 0, 1{LF}    dw 24, 0x80000018{LF}    dw 0, 0, 0{LF}    dh 0, 1{LF}    dw 1, 0x80000030{LF}    dw 0, 0, 0{LF}    dh 0, 1{LF}    dw 0x0409, 0x00000048{LF}    dw rva __wincmd_manifest_xml, __wincmd_manifest_end - __wincmd_manifest_xml, 65001, 0{LF}__wincmd_manifest_xml:{LF}    db {SQUOTE}{WIN_MANIFEST_XML}{SQUOTE}{LF}__wincmd_manifest_end:{LF}section {SQUOTE}.reloc{SQUOTE} fixups data readable discardable"
+    );
+}
+
+fn emit_nasm_cpu(out: &mut String, cpu: Option<CpuIsa>) {
+    if cpu == Some(CpuIsa::X86_286) {
+        let _ = writeln!(out, "CPU 286");
+    } else {
+        let _ = writeln!(out, "CPU 8086");
+    }
+}
+
+fn emit_jwasm_cpu(out: &mut String, cpu: Option<CpuIsa>) {
+    if cpu == Some(CpuIsa::X86_286) {
+        let _ = writeln!(out, ".286p");
+    } else {
+        let _ = writeln!(out, ".8086");
+    }
+}
+
+fn open_section(
+    out: &mut String,
+    fmt: BinaryFormat,
+    kind: SectionKind,
+    target: TargetAssembler,
+    span: &SourceSpan,
+) -> Result<String, ToolError> {
+    match (fmt, kind, target) {
+        (BinaryFormat::Com3Part, SectionKind::Resident, TargetAssembler::Nasm) => {
+            out.push_str("SECTION .resident align=16 vstart=0x0100");
+            out.push(LF);
+            out.push_str("wincmd_res_base:");
+            out.push(LF);
+            Ok("wincmd_res_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Resident, TargetAssembler::Fasm) => {
+            out.push_str("org 0x0100");
+            out.push(LF);
+            out.push_str("wincmd_res_base:");
+            out.push(LF);
+            Ok("wincmd_res_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Resident, TargetAssembler::Jwasm) => {
+            out.push_str("RESIDENT_SEG SEGMENT PARA PUBLIC 'RES'");
+            out.push(LF);
+            out.push_str(
+                "ASSUME CS:RESIDENT_SEG, DS:RESIDENT_SEG, ES:RESIDENT_SEG, SS:RESIDENT_SEG",
+            );
+            out.push(LF);
+            out.push_str("ORG 0100h");
+            out.push(LF);
+            out.push_str("wincmd_res_base:");
+            out.push(LF);
+            Ok("wincmd_res_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Transient, TargetAssembler::Nasm) => {
+            out.push_str("SECTION .transient align=16 follows=.resident vstart=0x0000");
+            out.push(LF);
+            out.push_str("wincmd_trn_base:");
+            out.push(LF);
+            Ok("wincmd_trn_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Transient, TargetAssembler::Fasm) => {
+            out.push_str("org 0x0000");
+            out.push(LF);
+            out.push_str("wincmd_trn_base:");
+            out.push(LF);
+            Ok("wincmd_trn_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Transient, TargetAssembler::Jwasm) => {
+            out.push_str("TRANSIENT_SEG SEGMENT PARA PUBLIC 'TRN'");
+            out.push(LF);
+            out.push_str(
+                "ASSUME CS:TRANSIENT_SEG, DS:TRANSIENT_SEG, ES:TRANSIENT_SEG, SS:TRANSIENT_SEG",
+            );
+            out.push(LF);
+            out.push_str("ORG 0000h");
+            out.push(LF);
+            out.push_str("wincmd_trn_base:");
+            out.push(LF);
+            Ok("wincmd_trn_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Init, TargetAssembler::Nasm) => {
+            out.push_str("SECTION .init align=16 follows=.transient vstart=0x0000");
+            out.push(LF);
+            out.push_str("wincmd_init_base:");
+            out.push(LF);
+            Ok("wincmd_init_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Init, TargetAssembler::Fasm) => {
+            out.push_str("org 0x0000");
+            out.push(LF);
+            out.push_str("wincmd_init_base:");
+            out.push(LF);
+            Ok("wincmd_init_base".into())
+        }
+        (BinaryFormat::Com3Part, SectionKind::Init, TargetAssembler::Jwasm) => {
+            out.push_str("INIT_SEG SEGMENT PARA PUBLIC 'INIT'");
+            out.push(LF);
+            out.push_str("ASSUME CS:INIT_SEG, DS:INIT_SEG, ES:INIT_SEG, SS:INIT_SEG");
+            out.push(LF);
+            out.push_str("ORG 0000h");
+            out.push(LF);
+            out.push_str("wincmd_init_base:");
+            out.push(LF);
+            Ok("wincmd_init_base".into())
+        }
+        (_, SectionKind::Text | SectionKind::Rdata | SectionKind::Data | SectionKind::Bss, _)
+            if fmt != BinaryFormat::Com3Part =>
+        {
+            emit_standard_section(out, fmt, kind, target);
+            Ok("wincmd_seg_base".into())
+        }
+        _ => Err(ToolError::Lowering {
+            span: span.clone(),
+            assembler: target,
+            message: format!("section `{kind:?}` invalid in format `{fmt:?}`"),
+        }),
+    }
+}
+
+fn emit_standard_section(
+    out: &mut String,
+    fmt: BinaryFormat,
+    kind: SectionKind,
+    target: TargetAssembler,
+) {
+    if matches!(
+        fmt,
+        BinaryFormat::Com | BinaryFormat::Bin16 | BinaryFormat::Mz16
+    ) {
+        return;
+    }
+    match (kind, target) {
+        (SectionKind::Text, TargetAssembler::Nasm) => {
+            out.push_str("SECTION .text align=16");
+            out.push(LF);
+        }
+        (SectionKind::Rdata, TargetAssembler::Nasm) => {
+            out.push_str("SECTION .rdata align=16");
+            out.push(LF);
+        }
+        (SectionKind::Data, TargetAssembler::Nasm) => {
+            out.push_str("SECTION .data align=16");
+            out.push(LF);
+        }
+        (SectionKind::Bss, TargetAssembler::Nasm) => {
+            out.push_str("SECTION .bss align=16");
+            out.push(LF);
+        }
+        (SectionKind::Text, TargetAssembler::Fasm | TargetAssembler::FasmArm) => {
+            out.push_str("section '.text' code readable executable");
+            out.push(LF);
+        }
+        (SectionKind::Rdata, TargetAssembler::Fasm | TargetAssembler::FasmArm) => {
+            out.push_str("section '.rdata' data readable");
+            out.push(LF);
+        }
+        (SectionKind::Data, TargetAssembler::Fasm | TargetAssembler::FasmArm) => {
+            out.push_str("section '.data' data readable writeable");
+            out.push(LF);
+        }
+        (SectionKind::Bss, TargetAssembler::Fasm | TargetAssembler::FasmArm) => {
+            if matches!(
+                fmt,
+                BinaryFormat::Coff32 | BinaryFormat::Arm64Pe | BinaryFormat::Include
+            ) {
+                out.push_str("section '.bss' readable writeable");
+            } else {
+                out.push_str("section '.bss' data readable writeable");
+            }
+            out.push(LF);
+        }
+        (SectionKind::Text, TargetAssembler::Jwasm) => {
+            let _ = writeln!(out, ".CODE");
+        }
+        (SectionKind::Rdata, TargetAssembler::Jwasm) => {
+            let _ = writeln!(out, ".CONST");
+        }
+        (SectionKind::Data, TargetAssembler::Jwasm) => {
+            let _ = writeln!(out, ".DATA");
+        }
+        (SectionKind::Bss, TargetAssembler::Jwasm) => {
+            let _ = writeln!(out, ".DATA?");
+        }
+        (SectionKind::Text, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(out, ".text");
+        }
+        (SectionKind::Rdata, TargetAssembler::LlvmMc) => {
+            let dir = if fmt == BinaryFormat::ArmV4Pe {
+                ".section .rodata"
+            } else {
+                r#".section .rdata,"dr""#
+            };
+            let _ = writeln!(out, "{dir}");
+        }
+        (SectionKind::Data, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(out, ".data");
+        }
+        (SectionKind::Bss, TargetAssembler::LlvmMc) => {
+            let _ = writeln!(out, ".bss");
+        }
+        (SectionKind::Text, TargetAssembler::ArmAsm) => {
+            let _ = writeln!(out, "    AREA |.text|, CODE, READONLY");
+        }
+        (SectionKind::Rdata, TargetAssembler::ArmAsm) => {
+            let _ = writeln!(out, "    AREA |.rdata|, DATA, READONLY");
+        }
+        (SectionKind::Data, TargetAssembler::ArmAsm) => {
+            let _ = writeln!(out, "    AREA |.data|, DATA, READWRITE");
+        }
+        (SectionKind::Bss, TargetAssembler::ArmAsm) => {
+            out.push_str("    AREA |.bss|, NOINIT, READWRITE");
+            out.push(LF);
+        }
+        _ => {}
+    }
+}
+
+fn close_open_section(
+    out: &mut String,
+    fmt: BinaryFormat,
+    active: Option<SectionKind>,
+    target: TargetAssembler,
+) {
+    if fmt != BinaryFormat::Com3Part {
+        return;
+    }
+    let Some(sec) = active else {
+        return;
+    };
+    let (base, prefix, seg_name) = match sec {
+        SectionKind::Resident => ("wincmd_res_base", "RES", "RESIDENT_SEG"),
+        SectionKind::Transient => ("wincmd_trn_base", "TRN", "TRANSIENT_SEG"),
+        SectionKind::Init => ("wincmd_init_base", "INIT", "INIT_SEG"),
+        _ => return,
+    };
+    match target {
+        TargetAssembler::Nasm => {
+            out.push_str("align 16, db 0");
+            out.push(LF);
+            let _ = writeln!(out, "{prefix}_BYTE_LEN equ ($ - {base})");
+            let _ = writeln!(out, "{prefix}_PARAS equ ({prefix}_BYTE_LEN / 16)");
+        }
+        TargetAssembler::Fasm => {
+            let _ = writeln!(out, "repeat ((16 - (($ - {base}) and 15)) and 15)");
+            out.push_str("    db 0");
+            out.push(LF);
+            out.push_str("end repeat");
+            out.push(LF);
+            let _ = writeln!(out, "{prefix}_BYTE_LEN = ($ - {base})");
+            let _ = writeln!(out, "{prefix}_PARAS = ({prefix}_BYTE_LEN / 16)");
+        }
+        TargetAssembler::Jwasm => {
+            let _ = writeln!(out, "DB ((16 - (($ - {base}) AND 15)) AND 15) DUP(0)");
+            let _ = writeln!(out, "{prefix}_BYTE_LEN EQU ($ - {base})");
+            let _ = writeln!(out, "{prefix}_PARAS EQU ({prefix}_BYTE_LEN / 16)");
+            let _ = writeln!(out, "{seg_name} ENDS");
+        }
+        _ => {}
+    }
+}
+
+const fn win64_reg_code(reg: &str) -> u8 {
+    match reg.as_bytes() {
+        b"rcx" => 1,
+        b"rdx" => 2,
+        b"rbx" => 3,
+        b"rsp" => 4,
+        b"rbp" => 5,
+        b"rsi" => 6,
+        b"rdi" => 7,
+        b"r8" => 8,
+        b"r9" => 9,
+        b"r10" => 10,
+        b"r11" => 11,
+        b"r12" => 12,
+        b"r13" => 13,
+        b"r14" => 14,
+        b"r15" => 15,
+        _ => 0,
+    }
+}
+
+fn emit_win64_unwind_tables(
+    out: &mut String,
+    frames: &[(String, u32, Vec<String>)],
+    target: TargetAssembler,
+    fasm_mode: FasmPeMode,
+) {
+    match target {
+        TargetAssembler::Nasm => {
+            out.push_str("SECTION .xdata align=4 rdata");
+            out.push(LF);
+            for (name, stack_alloc, saved_regs) in frames {
+                emit_unwind_info_bytes(out, name, *stack_alloc, saved_regs, true);
+            }
+            out.push_str("SECTION .pdata align=4 rdata");
+            out.push(LF);
+            for (name, _, _) in frames {
+                let _ = writeln!(out, "    dd {name} wrt ..imagebase");
+                let _ = writeln!(out, "    dd {name}__end wrt ..imagebase");
+                let _ = writeln!(out, "    dd {name}__unwind wrt ..imagebase");
+            }
+        }
+        TargetAssembler::Fasm if fasm_mode == FasmPeMode::Coff64 => {}
+        TargetAssembler::Fasm => {
+            out.push_str("section '.xdata' data readable");
+            out.push(LF);
+            for (name, stack_alloc, saved_regs) in frames {
+                emit_unwind_info_bytes(out, name, *stack_alloc, saved_regs, false);
+            }
+            out.push_str("section '.pdata' data readable");
+            out.push(LF);
+            out.push_str("data 3");
+            out.push(LF);
+            for (name, _, _) in frames {
+                let _ = writeln!(out, "    dd rva {name}");
+                let _ = writeln!(out, "    dd rva {name}__end");
+                let _ = writeln!(out, "    dd rva {name}__unwind");
+            }
+            out.push_str("end data");
+            out.push(LF);
+        }
+        _ => {}
+    }
+}
+
+fn emit_fasm_pe32_idata_and_reloc(out: &mut String, module: &CanonicalModule) {
+    let imps: Vec<&str> = module
+        .items
+        .iter()
+        .filter_map(|it| {
+            if let TopItem::Extern { symbol, .. } = it {
+                symbol.strip_prefix("__imp__")
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !imps.is_empty() {
+        let _ = writeln!(
+            out,
+            "section {SQUOTE}.idata{SQUOTE} import data readable writeable{LF}    dd rva wincmd_k32_ilt, 0, 0, rva wincmd_k32_name, rva wincmd_k32_iat{LF}    dd 0, 0, 0, 0, 0{LF}wincmd_k32_ilt:"
+        );
+        for idx in 0..imps.len() {
+            let _ = writeln!(out, "    dd rva wincmd_hn_{idx}");
+        }
+        let _ = writeln!(out, "    dd 0{LF}wincmd_k32_iat:");
+        for (idx, raw) in imps.iter().enumerate() {
+            let _ = writeln!(out, "    __imp__{raw} dd rva wincmd_hn_{idx}");
+        }
+        let _ = writeln!(
+            out,
+            "    dd 0{LF}wincmd_k32_name db {SQUOTE}KERNEL32.dll{SQUOTE}, 0"
+        );
+        for (idx, raw) in imps.iter().enumerate() {
+            let clean = raw.split('@').next().unwrap_or(raw);
+            let _ = writeln!(
+                out,
+                "    align 2{LF}wincmd_hn_{idx}:{LF}    dw 0{LF}    db {SQUOTE}{clean}{SQUOTE}, 0"
+            );
+        }
+    }
+    let _ = writeln!(
+        out,
+        "section {SQUOTE}.reloc{SQUOTE} fixups data readable discardable"
+    );
+}
+
+fn emit_fasm_pe64_idata(out: &mut String, module: &CanonicalModule) {
+    let imps = collect_pe_imp_names(module);
+    if imps.is_empty() {
+        return;
+    }
+    out.push_str("section '.idata' import data readable writeable");
+    out.push(LF);
+    out.push_str("    dd rva wincmd_k32_ilt, 0, 0, rva wincmd_k32_name, rva wincmd_k32_iat");
+    out.push(LF);
+    out.push_str("    dd 0, 0, 0, 0, 0");
+    out.push(LF);
+    out.push_str("wincmd_k32_ilt:");
+    out.push(LF);
+    for api in &imps {
+        let _ = writeln!(out, "    dq rva wincmd_hn_{api}");
+    }
+    out.push_str("    dq 0");
+    out.push(LF);
+    out.push_str("wincmd_k32_iat:");
+    out.push(LF);
+    for api in &imps {
+        let _ = writeln!(out, "    __imp_{api} dq rva wincmd_hn_{api}");
+    }
+    out.push_str("    dq 0");
+    out.push(LF);
+    out.push_str("wincmd_k32_name db 'KERNEL32.dll', 0");
+    out.push(LF);
+    for api in &imps {
+        out.push_str("    align 2");
+        out.push(LF);
+        let _ = writeln!(out, "wincmd_hn_{api}:");
+        out.push_str("    dw 0");
+        out.push(LF);
+        let _ = writeln!(out, "    db '{api}', 0");
+    }
+}
+
+fn emit_unwind_info_bytes(
+    out: &mut String,
+    name: &str,
+    stack_alloc: u32,
+    saved_regs: &[String],
+    is_nasm: bool,
+) {
+    let mut codes: Vec<(String, u8, Option<u16>)> = Vec::new();
+    if stack_alloc > 0 {
+        if stack_alloc <= 128 {
+            let info = u8::try_from((stack_alloc / 8) - 1).unwrap_or(0);
+            codes.push((
+                format!("{name}__prolog_end - {name}"),
+                (info << 4) | 2,
+                None,
+            ));
+        } else {
+            let slots = u16::try_from(stack_alloc / 8).unwrap_or(0);
+            codes.push((format!("{name}__prolog_end - {name}"), 1, Some(slots)));
+        }
+    }
+    for (idx, reg) in saved_regs.iter().enumerate().rev() {
+        let rcode = win64_reg_code(reg);
+        codes.push((format!("{name}__push_{idx} - {name}"), rcode << 4, None));
+    }
+
+    let code_slot_count: usize = codes
+        .iter()
+        .map(|(_, _, extra)| if extra.is_some() { 2 } else { 1 })
+        .sum();
+
+    let _ = writeln!(out, "{name}__unwind:");
+    out.push_str("    db 1");
+    out.push(LF);
+    let _ = writeln!(out, "    db ({name}__prolog_end - {name})");
+    let _ = writeln!(out, "    db {code_slot_count}");
+    out.push_str("    db 0");
+    out.push(LF);
+    for (off_expr, op_byte, extra_word) in &codes {
+        let _ = writeln!(out, "    db ({off_expr}), 0x{op_byte:02X}");
+        if let Some(w) = extra_word {
+            let _ = writeln!(out, "    dw 0x{w:04X}");
+        }
+    }
+    if code_slot_count % 2 == 1 {
+        out.push_str("    dw 0");
+        out.push(LF);
+    }
+    if is_nasm {
+        out.push_str("    align 4, db 0");
+        out.push(LF);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::{lower_module, lower_module_fasm_coff64, lower_module_fasm_pe32};
+    use crate::parser::parse_canonical;
+
+    #[test]
+    fn container_layouts_fallbacks_and_mismatch_guards() -> Result<(), ToolError> {
+        let mz_no_entry = parse_canonical("mz0.asm", "@cpu 8086\n@format mz16\nretf\n")?;
+        let mz_286 = parse_canonical("mz2.asm", "@cpu 286\n@format mz16\n@entry e16\nretf\n")?;
+        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+            assert!(lower_module(&mz_no_entry, t).is_ok());
+            assert!(lower_module(&mz_286, t).is_ok());
+        }
+
+        let c32_src = "@cpu 386\n@format coff32\n@safeseh seh_fn\n@global start32\n@extern __imp__ExitProcess@4, dword\n@section text\n@proc seh_fn\n    ret\n@endproc\n@section rdata\n@data dd d1, 1\n@section data\n@data dd d2, 2\n@section bss\n@res dword b1, 1\n";
+        let c32_glob = parse_canonical("c32g.asm", c32_src)?;
+        assert!(lower_module_fasm_pe32(&c32_glob)?.contains("entry start32"));
+        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+            assert!(lower_module(&c32_glob, t).is_ok());
+        }
+        let c32_bare = parse_canonical("c32b.asm", "@cpu 386\n@format coff32\n@const K = 1\n@section rdata\n@data dd d0, 0\n")?;
+        assert!(lower_module_fasm_pe32(&c32_bare).is_ok());
+
+        let c64_empty = parse_canonical("c64e.asm", "@cpu x64\n@format coff64\n@const K = 1\n")?;
+        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+            assert!(lower_module(&c64_empty, t).is_ok());
+        }
+        let c64_src = "@cpu x64\n@format coff64\n@global f_zero\n@global f_big\n@extern __imp_ExitProcess, qword\n@section text\n@proc_frame f_zero, 0\n    @epilog_ret\n@endproc\n@proc_frame f_big, 4096, rbx\n    @epilog_ret\n@endproc\n@section bss\n@res qword q0, 1\n";
+        let c64_frames = parse_canonical("c64f.asm", c64_src)?;
+        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+            assert!(lower_module(&c64_frames, t).is_ok());
+        }
+        assert!(lower_module_fasm_coff64(&c64_frames, None).is_ok());
+
+        let v4_empty = parse_canonical("v4e.asm", "@cpu armv4\n@format armv4_pe\n")?;
+        let arm4_data_src = "@cpu armv4\n@format armv4_pe\n@entry e_v4\n@extern __imp_TerminateProcess, dword\n@section data\n@data dd v4w, 1\n@section bss\n@res dword v4b, 1\n";
+        let v4_data = parse_canonical("v4d.asm", arm4_data_src)?;
+        let thumb_bare_src = "@cpu armv7\n@format armv7_pe\n@global g_v7\n@extern __imp_ExitProcess, dword\n";
+        let v7_empty = parse_canonical("v7e.asm", thumb_bare_src)?;
+        let thumb_full_src = "@cpu armv7\n@format armv7_pe\n@entry e_v7\n@section text\n@proc e_v7\n    bx lr\n@endproc\n@section rdata\n@data dd r_v7, 1\n@section data\n@data dd d_v7, 2\n@section bss\n@res dword b_v7, 1\n";
+        let v7_full = parse_canonical("v7f.asm", thumb_full_src)?;
+        let a64_empty = parse_canonical("a64e.asm", "@cpu arm64\n@format arm64_pe\n")?;
+        for m in [&v4_empty, &v4_data, &v7_empty, &v7_full, &a64_empty] {
+            for t in [
+                TargetAssembler::FasmArm,
+                TargetAssembler::LlvmMc,
+                TargetAssembler::ArmAsm,
+            ] {
+                assert!(lower_module(m, t).is_ok());
+            }
+        }
+        let v4_bad_sec = parse_canonical("v4bad.asm", "@cpu armv4\n@format armv4_pe\n@section resident\n")?;
+        assert!(lower_module(&v4_bad_sec, TargetAssembler::FasmArm)?.contains("'.sec'"));
+        assert!(lower_module(&v4_bad_sec, TargetAssembler::LlvmMc).is_err());
+
+        // Direct container target-mismatch guards
+        let mut s = String::new();
+        assert!(emit_module_preamble(&mut s, &mz_no_entry, TargetAssembler::FasmArm, FasmPeMode::Default).is_err());
+        assert!(emit_module_preamble(&mut s, &c32_bare, TargetAssembler::FasmArm, FasmPeMode::Default).is_err());
+        assert!(emit_module_preamble(&mut s, &c64_empty, TargetAssembler::FasmArm, FasmPeMode::Default).is_err());
+        assert!(emit_module_preamble(&mut s, &a64_empty, TargetAssembler::Nasm, FasmPeMode::Default).is_err());
+
+        let req_bad_arm = ProcEmitReq {
+            module: &c64_frames,
+            name: "f",
+            kind: &ProcKind::Win64Frame {
+                stack_alloc: 0,
+                saved_regs: Vec::new(),
+            },
+            body: &[],
+            active_seg_base: "",
+            target: TargetAssembler::FasmArm,
+            span: &SourceSpan::new("t.asm", 1, 1),
+        };
+        assert!(emit_proc_prologue(&mut s, &req_bad_arm).is_err());
+
+        // Exercise fallback no-op arms on internal helpers
+        emit_coff32_load_config(&mut s, "seh_fn", TargetAssembler::FasmArm, FasmPeMode::Default);
+        emit_coff64_cfg_nop(&mut s, TargetAssembler::FasmArm);
+        emit_coff64_load_config(&mut s, &c64_empty, TargetAssembler::FasmArm, FasmPeMode::Default);
+        emit_standard_section(&mut s, BinaryFormat::Include, SectionKind::Resident, TargetAssembler::Nasm);
+        close_open_section(&mut s, BinaryFormat::Com3Part, Some(SectionKind::Text), TargetAssembler::Nasm);
+        close_open_section(&mut s, BinaryFormat::Com3Part, Some(SectionKind::Resident), TargetAssembler::FasmArm);
+        Ok(())
+    }
+}

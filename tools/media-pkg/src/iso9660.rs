@@ -54,13 +54,6 @@ fn append_dir_record(
     sec_buf[base + 33..base + 33 + ident.len()].copy_from_slice(ident);
 }
 
-fn pad_to_sector(buf: &mut Vec<u8>) {
-    let rem = buf.len() % ISO_SECTOR;
-    if rem != 0 {
-        buf.resize(buf.len() + (ISO_SECTOR - rem), 0);
-    }
-}
-
 struct DirNode<'a> {
     name: String,
     files: Vec<(String, &'a [u8])>,
@@ -279,8 +272,9 @@ fn encode_iso_dir_blobs(
                 false,
             );
         }
-        pad_to_sector(&mut buf);
-        let target_bytes = usize::try_from(own_len).unwrap_or(ISO_SECTOR);
+        let target_bytes = usize::try_from(own_len)
+            .unwrap_or(ISO_SECTOR)
+            .max(buf.len().next_multiple_of(ISO_SECTOR));
         buf.resize(target_bytes, 0);
         dir_blobs.push(buf);
     }

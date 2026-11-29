@@ -87,10 +87,8 @@ fn collect_tree_files(
         } else {
             let rel = p
                 .strip_prefix(root)
-                .map_or_else(
-                    |_| p.to_string_lossy().into_owned(),
-                    |s| s.to_string_lossy().into_owned(),
-                )
+                .unwrap_or(&p)
+                .to_string_lossy()
                 .replace(92 as char, "/");
             out.insert(rel, fs::read(&p)?);
         }
@@ -333,10 +331,8 @@ fn stage_dos_win16_zip(
         dos_zip.push((format!("dos16/{core}"), b.clone()));
         iso_owned.push((format!("DOS16/{core}"), b));
     }
-    let mz_b = read_first_built(
-        build_dir,
-        &["fasm/dos16/WINCMDMZ.EXE", "jwasm/dos16/WINCMDMZ.EXE"],
-    )?;
+    let mz_candidates = ["fasm/dos16/WINCMDMZ.EXE", "jwasm/dos16/WINCMDMZ.EXE"];
+    let mz_b = read_first_built(build_dir, &mz_candidates)?;
     dos_zip.push((String::from("dos16/WINCMDMZ.EXE"), mz_b.clone()));
     iso_owned.push((String::from("DOS16/WINCMDMZ.EXE"), mz_b));
     for &u in &DOS16_UTIL_COMS {
@@ -463,8 +459,10 @@ pub fn package_all(
 
     let mut sums = String::new();
     for (name, _, hash) in &records {
-        use core::fmt::Write as _;
-        let _ = writeln!(sums, "{hash}  {name}");
+        sums.push_str(hash);
+        sums.push_str("  ");
+        sums.push_str(name);
+        sums.push('\n');
     }
     fs::write(out_dir.join("SHA256SUMS.txt"), sums.as_bytes())?;
     Ok(ReleaseManifest { artifacts: records })
@@ -482,37 +480,50 @@ where
     S: AsRef<str>,
     W: Write,
 {
-    let mut iter = args.into_iter().skip(1);
+    let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    run_cli_inner(&collected, out)
+}
+
+fn run_cli_inner(args: &[String], out: &mut dyn Write) -> Result<(), ToolError> {
+    let mut iter = args.iter().skip(1);
     let mut root = PathBuf::from(".");
     let mut build_dir = PathBuf::from("build");
     let mut dist_src = PathBuf::from("dist/src");
     let mut out_dir = PathBuf::from("dist/release");
 
     while let Some(arg) = iter.next() {
-        match arg.as_ref() {
+        match arg.as_str() {
             "--root" => {
-                let v = iter.next().ok_or_else(|| ToolError::CliUsage {
-                    message: String::from("--root requires a path"),
-                })?;
-                root = PathBuf::from(v.as_ref());
+                let Some(v) = iter.next() else {
+                    return Err(ToolError::CliUsage {
+                        message: String::from("--root requires a path"),
+                    });
+                };
+                root = PathBuf::from(v);
             }
             "--build-dir" => {
-                let v = iter.next().ok_or_else(|| ToolError::CliUsage {
-                    message: String::from("--build-dir requires a path"),
-                })?;
-                build_dir = PathBuf::from(v.as_ref());
+                let Some(v) = iter.next() else {
+                    return Err(ToolError::CliUsage {
+                        message: String::from("--build-dir requires a path"),
+                    });
+                };
+                build_dir = PathBuf::from(v);
             }
             "--dist-src" => {
-                let v = iter.next().ok_or_else(|| ToolError::CliUsage {
-                    message: String::from("--dist-src requires a path"),
-                })?;
-                dist_src = PathBuf::from(v.as_ref());
+                let Some(v) = iter.next() else {
+                    return Err(ToolError::CliUsage {
+                        message: String::from("--dist-src requires a path"),
+                    });
+                };
+                dist_src = PathBuf::from(v);
             }
             "--out-dir" => {
-                let v = iter.next().ok_or_else(|| ToolError::CliUsage {
-                    message: String::from("--out-dir requires a path"),
-                })?;
-                out_dir = PathBuf::from(v.as_ref());
+                let Some(v) = iter.next() else {
+                    return Err(ToolError::CliUsage {
+                        message: String::from("--out-dir requires a path"),
+                    });
+                };
+                out_dir = PathBuf::from(v);
             }
             other => {
                 return Err(ToolError::CliUsage {
@@ -523,12 +534,12 @@ where
     }
 
     let manifest = package_all(&root, &build_dir, &dist_src, &out_dir)?;
-    writeln!(
-        out,
-        "media-pkg: mastered {} reproducible artifacts in {}",
+    let summary = format!(
+        "media-pkg: mastered {} reproducible artifacts in {}\n",
         manifest.artifacts.len(),
         out_dir.display()
-    )?;
+    );
+    out.write_all(summary.as_bytes())?;
     Ok(())
 }
 
@@ -549,6 +560,7 @@ mod tests {
 ",
             ),
             ("EMPTY.TXT", b""),
+            ("A-B_1.TXT", b"HYPHEN"),
             ("README", b"NO_EXT"),
             ("BIGDATA.BIN", &big),
         ];
@@ -608,6 +620,7 @@ mod tests {
         }
         let mut entries: Vec<(&str, &[u8])> = vec![
             ("README.MD", b"# Hello ISO"),
+            ("DOCS/INFO.TXT", b"EVEN_DIR"),
             ("WIN64/WINCMD64.EXE", &payload_a),
         ];
         for name in &owned_names {
@@ -654,18 +667,12 @@ mod tests {
 
         let long_path = format!("{}/{}", "d".repeat(110), "file.asm");
         let multi_blk = vec![0xABu8; 70_000];
-        let tar = build_ustar(
-            "t.tar",
-            &[
-                (
-                    "short.sh",
-                    b"#!/bin/sh
-",
-                    true,
-                ),
-                (&long_path, &multi_blk, false),
-            ],
-        )?;
+        let tar_entries: &[(&str, &[u8], bool)] = &[
+            ("short.sh", b"#!/bin/sh\n", true),
+            (&long_path, &multi_blk, false),
+            ("aligned.bin", &[0x55u8; 512], false),
+        ];
+        let tar = build_ustar("t.tar", tar_entries)?;
         let gz = gzip_stored(&tar);
         let un_gz = gunzip_stored("t.tar.gz", &gz)?;
         assert_eq!(un_gz, tar);
@@ -730,5 +737,105 @@ mod tests {
         };
         assert_eq!(rm.clone(), rm);
         assert_ne!(format!("{rm:?}"), "");
+    }
+
+    struct FailWriter;
+    impl Write for FailWriter {
+        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("simulated write failure"))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn synthetic_package_fallbacks_and_writer_error() -> Result<(), ToolError> {
+        let base = std::env::temp_dir().join(format!("wincmd_mp_cov_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("repo");
+        let build = base.join("build");
+        let dist = base.join("dist_src");
+        let out = base.join("out");
+
+        fs::create_dir_all(root.join("asm/tc"))?;
+        for f in ["README.md", "BUILD.BAT", "BUILD.CMD", "make.bat"] {
+            fs::write(root.join(f), b"rem\r\n")?;
+        }
+        fs::write(root.join("asm/tc/stub.inc"), b"; stub\n")?;
+
+        for tc in ["nasm", "fasm", "jwasm"] {
+            let d = dist.join(tc).join("dos16");
+            fs::create_dir_all(&d)?;
+            fs::write(d.join("wincmd.asm"), b"nop\n")?;
+        }
+
+        fs::create_dir_all(build.join("nasm/dos16"))?;
+        for core in ["WINCMD.COM", "WINCMD1.COM", "WINCMD.MSG", "ASMCONV.COM"] {
+            fs::write(build.join("nasm/dos16").join(core), b"\xC3")?;
+        }
+        for u in DOS16_UTIL_COMS {
+            fs::write(build.join("nasm/dos16").join(u), b"\xC3")?;
+        }
+        // Only jwasm WINCMDMZ.EXE exists -> exercises read_first_built fallback!
+        fs::create_dir_all(build.join("jwasm/dos16"))?;
+        fs::write(build.join("jwasm/dos16/WINCMDMZ.EXE"), b"MZ")?;
+
+        fs::create_dir_all(build.join("nasm/win16"))?;
+        for w in ["WINCMD.PIF", "WINCMD16.EXE", "WINCMD286.EXE"] {
+            fs::write(build.join("nasm/win16").join(w), b"NE")?;
+        }
+
+        for (sub, sh) in [
+            ("nasm/x86_32", "WINCMD32.EXE"),
+            ("nasm/x86_64", "WINCMD64.EXE"),
+            ("llvm/arm32", "WINCMD_ARM32.EXE"),
+            ("llvm/arm64", "WINCMD_ARM64.EXE"),
+        ] {
+            let d = build.join(sub);
+            fs::create_dir_all(&d)?;
+            fs::write(d.join(sh), b"MZ")?;
+            for u in PE_UTIL_EXES {
+                fs::write(d.join(u), b"MZ")?;
+            }
+        }
+
+        let root_s = root.to_string_lossy().into_owned();
+        let build_s = build.to_string_lossy().into_owned();
+        let dist_s = dist.to_string_lossy().into_owned();
+        let out_s = out.to_string_lossy().into_owned();
+        let args = [
+            "media-pkg",
+            "--root",
+            &root_s,
+            "--build-dir",
+            &build_s,
+            "--dist-src",
+            &dist_s,
+            "--out-dir",
+            &out_s,
+        ];
+        let mut ok_buf = Vec::new();
+        run_cli(args, &mut ok_buf)?;
+        assert_ne!(ok_buf.len(), 0);
+
+        fs::create_dir_all(build.join("fasm/dos16"))?;
+        fs::write(build.join("fasm/dos16/WINCMDMZ.EXE"), b"MZ")?;
+        fs::create_dir_all(build.join("fasmarm/arm32"))?;
+        fs::write(build.join("fasmarm/arm32/WINCMD_ARMV4.EXE"), b"MZ")?;
+        fs::write(build.join("fasmarm/arm32/WINCMD_ARM32.EXE"), b"MZ")?;
+        for u in PE_UTIL_EXES {
+            fs::write(build.join("fasmarm/arm32").join(u), b"MZ")?;
+        }
+        ok_buf.clear();
+        run_cli(args, &mut ok_buf)?;
+        assert_ne!(ok_buf.len(), 0);
+
+        let mut fail_w = FailWriter;
+        fail_w.flush()?;
+        assert!(run_cli(args, &mut fail_w).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+        Ok(())
     }
 }

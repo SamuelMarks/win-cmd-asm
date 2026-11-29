@@ -2,9 +2,13 @@
 //! stack-balance & `@clobbers`/ABI verifier, ISA opcode purity checker, 3-assembler
 //! equivalence comparator, and binary footprint budget gate.
 
+mod iat_gate;
 mod x64_equiv;
 
-use asm_conv::ast::{BinaryFormat, CanonicalModule, DocBlock, ProcKind, Stmt, TopItem};
+use asm_conv::ast::{
+    ArmPseudoOp, BinaryFormat, CanonicalModule, DocBlock, MemRef, Operand, ProcKind,
+    SegmentOverride, Stmt, TopItem,
+};
 use asm_conv::parser::parse_canonical;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -121,6 +125,7 @@ pub fn verify_semantics(
     let Some(isa) = module.cpu else {
         return Ok(());
     };
+    iat_gate::verify_module_static_imports(module, isa)?;
 
     for item in &module.items {
         match item {
@@ -237,7 +242,9 @@ fn verify_proc_sequential_hazards(ctx: &ProcVerifyCtx<'_>) -> Result<(), ToolErr
         if let Stmt::Instruction {
             mnemonic,
             operands,
+            typed_operands,
             span,
+            ..
         } = stmt
         {
             if let Some(int_span) = prev_int25_26.take()
@@ -266,6 +273,7 @@ fn verify_proc_sequential_hazards(ctx: &ProcVerifyCtx<'_>) -> Result<(), ToolErr
                     ctx.proc_name,
                     mnemonic,
                     operands,
+                    typed_operands,
                     span,
                     &mut tainted_arith_regs,
                 )?;
@@ -349,12 +357,28 @@ fn verify_proc_cfg_stack(
                     });
                 }
             }
-            Stmt::Instruction { .. } => {
-                step_cfg_instruction(ctx, pc, depth, enter_alloc, label_to_pc, &mut worklist)?;
+            Stmt::Instruction {
+                mnemonic,
+                operands,
+                span,
+                ..
+            } => {
+                let insn = CfgInsnRef {
+                    mnemonic,
+                    operands,
+                    span,
+                };
+                step_cfg_instruction(ctx, pc, depth, enter_alloc, &insn, label_to_pc, &mut worklist)?;
             }
         }
     }
     Ok(())
+}
+
+struct CfgInsnRef<'a> {
+    mnemonic: &'a str,
+    operands: &'a [String],
+    span: &'a SourceSpan,
 }
 
 fn step_cfg_instruction(
@@ -362,17 +386,13 @@ fn step_cfg_instruction(
     pc: usize,
     depth: i32,
     enter_alloc: i32,
+    insn: &CfgInsnRef<'_>,
     label_to_pc: &BTreeMap<String, usize>,
     worklist: &mut Vec<(usize, i32)>,
 ) -> Result<(), ToolError> {
-    let Stmt::Instruction {
-        mnemonic,
-        operands,
-        span,
-    } = &ctx.body[pc]
-    else {
-        return Ok(());
-    };
+    let mnemonic = insn.mnemonic;
+    let operands = insn.operands;
+    let span = insn.span;
     let delta = if mnemonic == "leave" {
         let slot: i32 = match ctx.isa {
             CpuIsa::X86_8086 | CpuIsa::X86_286 => 2,
@@ -386,7 +406,7 @@ fn step_cfg_instruction(
     let next_depth = depth + delta;
 
     if matches!(ctx.isa, CpuIsa::ArmV4 | CpuIsa::ArmV7)
-        && matches!(mnemonic.as_str(), "bl" | "call_iat")
+        && matches!(mnemonic, "bl" | "call_iat")
         && depth % 8 != 0
     {
         return Err(ToolError::AbiLint {
@@ -401,7 +421,7 @@ fn step_cfg_instruction(
         let uses_sp_mem = operands
             .iter()
             .any(|op| op.to_ascii_lowercase().contains("[sp"));
-        if (matches!(mnemonic.as_str(), "bl" | "blr" | "call_iat") && depth % 16 != 0)
+        if (matches!(mnemonic, "bl" | "blr" | "call_iat") && depth % 16 != 0)
             || (uses_sp_mem && depth % 16 != 0 && next_depth % 16 != 0)
         {
             return Err(ToolError::AbiLint {
@@ -455,7 +475,7 @@ fn verify_proc_clobbers_and_abi(ctx: &ProcVerifyCtx<'_>) -> Result<(), ToolError
         } = stmt
         {
             if mnemonic == "push" {
-                if let Some(op0) = operands.first() {
+                for op0 in operands.iter().take(1) {
                     for part in op0.trim().trim_matches(&['{', '}'][..]).split(',') {
                         let fam = canonical_reg_family(ctx.isa, part);
                         if !fam.is_empty() {
@@ -470,12 +490,8 @@ fn verify_proc_clobbers_and_abi(ctx: &ProcVerifyCtx<'_>) -> Result<(), ToolError
                     pushed_regs.insert(canonical_reg_family(ctx.isa, r));
                 }
             } else if mnemonic == "stp" && operands.get(2).is_some_and(|m| m.contains("sp")) {
-                if let Some(r0) = operands.first() {
-                    pushed_regs.insert(canonical_reg_family(ctx.isa, r0));
-                }
-                if let Some(r1) = operands.get(1) {
-                    pushed_regs.insert(canonical_reg_family(ctx.isa, r1));
-                }
+                pushed_regs.insert(canonical_reg_family(ctx.isa, &operands[0]));
+                pushed_regs.insert(canonical_reg_family(ctx.isa, &operands[1]));
             } else {
                 collect_modified_regs(
                     ctx.isa,
@@ -518,7 +534,25 @@ fn verify_proc_clobbers_and_abi(ctx: &ProcVerifyCtx<'_>) -> Result<(), ToolError
     Ok(())
 }
 
-fn check_8086_purity(m: &str, operands: &[String], span: &SourceSpan) -> Result<(), ToolError> {
+const fn has_386_seg_override(op: &Operand) -> bool {
+    matches!(
+        op,
+        Operand::Mem(MemRef {
+            seg: Some(SegmentOverride::Fs | SegmentOverride::Gs),
+            ..
+        }) | Operand::FarMem(MemRef {
+            seg: Some(SegmentOverride::Fs | SegmentOverride::Gs),
+            ..
+        })
+    )
+}
+
+fn check_8086_purity(
+    m: &str,
+    operands: &[String],
+    typed_operands: &[Operand],
+    span: &SourceSpan,
+) -> Result<(), ToolError> {
     const BANNED_8086: &[&str] = &[
         "pusha", "popa", "pushad", "popad", "enter", "leave", "movzx", "movsx", "bswap", "shld",
         "shrd", "bt", "bts", "btr", "btc", "bsf", "bsr",
@@ -544,9 +578,12 @@ fn check_8086_purity(m: &str, operands: &[String], span: &SourceSpan) -> Result<
         });
     }
     if m == "push"
-        && operands
+        && (matches!(
+            typed_operands.first(),
+            Some(Operand::AddrOf(_) | Operand::ImmHash(_))
+        ) || operands
             .first()
-            .is_some_and(|o| is_immediate_token(o.trim()))
+            .is_some_and(|o| is_immediate_token(o.trim())))
     {
         return Err(ToolError::OpcodePurity {
             span: span.clone(),
@@ -567,17 +604,34 @@ fn check_8086_purity(m: &str, operands: &[String], span: &SourceSpan) -> Result<
             message: format!("`{m}` count must be `1` or `cl` on 8086"),
         });
     }
-    for op in operands {
-        let lo = op.to_ascii_lowercase();
-        if lo.contains("fs:") || lo.contains("gs:") {
-            return Err(ToolError::OpcodePurity {
-                span: span.clone(),
-                isa: CpuIsa::X86_8086,
-                message: "386 segment overrides `fs:`/`gs:` forbidden on 8086".into(),
-            });
-        }
+    if typed_operands.iter().any(has_386_seg_override)
+        || operands.iter().any(|op| {
+            let lo = op.to_ascii_lowercase();
+            lo.contains("fs:") || lo.contains("gs:")
+        })
+    {
+        return Err(ToolError::OpcodePurity {
+            span: span.clone(),
+            isa: CpuIsa::X86_8086,
+            message: "386 segment overrides `fs:`/`gs:` forbidden on 8086".into(),
+        });
     }
     Ok(())
+}
+
+fn arm_pseudo_writes_x18(pseudo: &ArmPseudoOp) -> bool {
+    let is_x18 = |r: &str| matches!(r.trim().to_ascii_lowercase().as_str(), "x18" | "w18");
+    match pseudo {
+        ArmPseudoOp::Uxtw { rd, .. }
+        | ArmPseudoOp::AdrSym { rd, .. }
+        | ArmPseudoOp::MovImm32 { rd, .. } => is_x18(rd),
+        ArmPseudoOp::LdrSym32 { rt, .. } => is_x18(rt),
+        ArmPseudoOp::StrSym32 { tmp, .. } => is_x18(tmp),
+        ArmPseudoOp::CallIat { .. }
+        | ArmPseudoOp::PacProlog
+        | ArmPseudoOp::PacEpilog
+        | ArmPseudoOp::BtiLanding => false,
+    }
 }
 
 fn check_stmt_isa_purity(
@@ -588,6 +642,8 @@ fn check_stmt_isa_purity(
     let Stmt::Instruction {
         mnemonic,
         operands,
+        typed_operands,
+        arm_pseudo,
         span,
     } = stmt
     else {
@@ -596,7 +652,16 @@ fn check_stmt_isa_purity(
     let m = mnemonic.as_str();
 
     match isa {
-        CpuIsa::X86_8086 => check_8086_purity(m, operands, span)?,
+        CpuIsa::X86_8086 => check_8086_purity(m, operands, typed_operands, span)?,
+        CpuIsa::X86_286 => {
+            if typed_operands.iter().any(has_386_seg_override) {
+                return Err(ToolError::OpcodePurity {
+                    span: span.clone(),
+                    isa,
+                    message: "386 segment overrides `fs:`/`gs:` forbidden on 80286".into(),
+                });
+            }
+        }
         CpuIsa::Ia32 => {
             if m.starts_with("cmov")
                 || matches!(m, "bswap" | "xadd" | "cmpxchg" | "cmpxchg8b" | "cpuid")
@@ -630,17 +695,18 @@ fn check_stmt_isa_purity(
             }
         }
         CpuIsa::Arm64 => {
-            if let Some(dst) = operands.first() {
-                let d = dst.trim().to_ascii_lowercase();
-                if (d == "x18" || d == "w18")
-                    && !matches!(m, "cmp" | "tst" | "cbz" | "cbnz" | "tbz" | "tbnz" | "str")
-                {
-                    return Err(ToolError::AbiLint {
-                        span: span.clone(),
-                        proc_name: proc_name.unwrap_or("<top>").to_owned(),
-                        message: "writing to Windows ARM64 platform register `x18`/`w18` (`TEB`) is strictly forbidden".into(),
-                    });
-                }
+            let writes_x18 = arm_pseudo.as_ref().is_some_and(arm_pseudo_writes_x18)
+                || operands.first().is_some_and(|dst| {
+                    let d = dst.trim().to_ascii_lowercase();
+                    (d == "x18" || d == "w18")
+                        && !matches!(m, "cmp" | "tst" | "cbz" | "cbnz" | "tbz" | "tbnz" | "str")
+                });
+            if writes_x18 {
+                return Err(ToolError::AbiLint {
+                    span: span.clone(),
+                    proc_name: proc_name.unwrap_or("<top>").to_owned(),
+                    message: "writing to Windows ARM64 platform register `x18`/`w18` (`TEB`) is strictly forbidden".into(),
+                });
             }
         }
         CpuIsa::ArmV7 => {
@@ -657,7 +723,7 @@ fn check_stmt_isa_purity(
                 });
             }
         }
-        CpuIsa::X86_286 | CpuIsa::X86_64 => {}
+        CpuIsa::X86_64 => {}
     }
 
     Ok(())
@@ -667,14 +733,20 @@ fn check_win16_selector_safety(
     proc_name: &str,
     mnemonic: &str,
     operands: &[String],
+    typed_operands: &[Operand],
     span: &SourceSpan,
     tainted: &mut BTreeSet<String>,
 ) -> Result<(), ToolError> {
-    if !is_readonly_or_branch_mnemonic(mnemonic, operands)
-        && mnemonic != "call"
-        && let Some(dst) = operands.first()
-        && dst.to_ascii_lowercase().contains("cs:")
-    {
+    let dst_is_cs_mem = matches!(
+        typed_operands.first(),
+        Some(Operand::Mem(MemRef {
+            seg: Some(SegmentOverride::Cs),
+            ..
+        }))
+    ) || operands
+        .first()
+        .is_some_and(|dst| dst.to_ascii_lowercase().contains("cs:"));
+    if !is_readonly_or_branch_mnemonic(mnemonic, operands) && mnemonic != "call" && dst_is_cs_mem {
         return Err(ToolError::AbiLint {
             span: span.clone(),
             proc_name: proc_name.to_owned(),
@@ -838,12 +910,10 @@ fn parse_signed_imm(raw: &str) -> Option<i32> {
     if let Some(neg) = t.strip_prefix('-') {
         return parse_signed_imm(neg).map(|v| -v);
     }
-    t.strip_prefix("0x")
-        .or_else(|| t.strip_prefix("0X"))
-        .map_or_else(
-            || t.parse::<i32>().ok(),
-            |hex| i32::from_str_radix(hex, 16).ok(),
-        )
+    match t.as_bytes() {
+        [b'0', b'x' | b'X', ..] => i32::from_str_radix(&t[2..], 16).ok(),
+        _ => t.parse::<i32>().ok(),
+    }
 }
 
 fn is_return_mnemonic(mnemonic: &str, operands: &[String]) -> bool {
@@ -1028,6 +1098,13 @@ fn canonical_reg_family(isa: CpuIsa, tok: &str) -> String {
     }
 }
 
+fn insert_reg_family(isa: CpuIsa, reg: &str, out: &mut BTreeSet<String>) {
+    let fam = canonical_reg_family(isa, reg);
+    if !fam.is_empty() {
+        out.insert(fam);
+    }
+}
+
 fn collect_call_clobbers(
     isa: CpuIsa,
     mnemonic: &str,
@@ -1036,17 +1113,14 @@ fn collect_call_clobbers(
     out: &mut BTreeSet<String>,
 ) {
     if matches!(mnemonic, "bl" | "blr" | "call_iat") {
-        let lr = canonical_reg_family(isa, "lr");
-        if !lr.is_empty() {
-            out.insert(lr);
-        }
+        insert_reg_family(isa, "lr", out);
     }
     if mnemonic == "call_iat" {
         if matches!(isa, CpuIsa::ArmV4 | CpuIsa::ArmV7) {
             for scratch in ["r0", "r1", "r2", "r3", "r12", "lr"] {
                 out.insert(scratch.into());
             }
-        } else if isa == CpuIsa::Arm64 {
+        } else {
             for scratch in [
                 "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
                 "x13", "x14", "x15", "x16", "x17", "x30",
@@ -1065,7 +1139,7 @@ fn collect_call_clobbers(
         }
         return;
     }
-    if let Some(callee) = operands.first() {
+    for callee in operands.iter().take(1) {
         let trimmed = callee.trim();
         let lo = trimmed.to_ascii_lowercase();
         if let Some(cset) = known_clobbers.get(trimmed) {
@@ -1142,25 +1216,16 @@ fn collect_modified_regs(
 ) {
     if is_readonly_or_branch_mnemonic(mnemonic, operands) {
         if mnemonic.starts_with("loop") {
-            let cx = canonical_reg_family(isa, "cx");
-            if !cx.is_empty() {
-                out.insert(cx);
-            }
+            insert_reg_family(isa, "cx", out);
         }
         return;
     }
 
     if matches!(mnemonic, "enter" | "leave" | "popa") {
-        let bp = canonical_reg_family(isa, "bp");
-        if !bp.is_empty() {
-            out.insert(bp);
-        }
+        insert_reg_family(isa, "bp", out);
         if mnemonic == "popa" {
             for r in ["ax", "bx", "cx", "dx", "si", "di"] {
-                let fam = canonical_reg_family(isa, r);
-                if !fam.is_empty() {
-                    out.insert(fam);
-                }
+                insert_reg_family(isa, r, out);
             }
         }
         return;
@@ -1182,22 +1247,13 @@ fn collect_modified_regs(
     }
 
     if matches!(mnemonic, "mul" | "imul" | "div" | "idiv") && operands.len() == 1 {
-        let a = canonical_reg_family(isa, "ax");
-        let d = canonical_reg_family(isa, "dx");
-        if !a.is_empty() {
-            out.insert(a);
-        }
-        if !d.is_empty() {
-            out.insert(d);
-        }
+        insert_reg_family(isa, "ax", out);
+        insert_reg_family(isa, "dx", out);
         return;
     }
 
     if matches!(mnemonic, "cwd" | "cdq" | "cqo") {
-        let d = canonical_reg_family(isa, "dx");
-        if !d.is_empty() {
-            out.insert(d);
-        }
+        insert_reg_family(isa, "dx", out);
         return;
     }
 
@@ -1207,29 +1263,20 @@ fn collect_modified_regs(
 
     if mnemonic == "xchg" && operands.len() == 2 {
         for op in operands {
-            let fam = canonical_reg_family(isa, op);
-            if !fam.is_empty() {
-                out.insert(fam);
-            }
+            insert_reg_family(isa, op, out);
         }
         return;
     }
 
     if mnemonic == "ldp" && operands.len() >= 2 {
         for op in &operands[..2] {
-            let fam = canonical_reg_family(isa, op);
-            if !fam.is_empty() {
-                out.insert(fam);
-            }
+            insert_reg_family(isa, op, out);
         }
         return;
     }
 
     if let Some(op0) = operands.first() {
-        let fam = canonical_reg_family(isa, op0);
-        if !fam.is_empty() {
-            out.insert(fam);
-        }
+        insert_reg_family(isa, op0, out);
     }
 }
 
@@ -1244,27 +1291,18 @@ fn collect_arm_special_modified_regs(
         && let Some(op0) = operands.first()
     {
         for part in op0.trim().trim_matches(&['{', '}'][..]).split(',') {
-            let fam = canonical_reg_family(isa, part);
-            if !fam.is_empty() {
-                out.insert(fam);
-            }
+            insert_reg_family(isa, part, out);
         }
         return true;
     }
     if matches!(mnemonic, "umull" | "smull" | "umlal" | "smlal") && operands.len() >= 2 {
         for op in &operands[..2] {
-            let fam = canonical_reg_family(isa, op);
-            if !fam.is_empty() {
-                out.insert(fam);
-            }
+            insert_reg_family(isa, op, out);
         }
         return true;
     }
     if mnemonic == "mrc" && operands.len() >= 3 {
-        let fam = canonical_reg_family(isa, &operands[2]);
-        if !fam.is_empty() {
-            out.insert(fam);
-        }
+        insert_reg_family(isa, &operands[2], out);
         return true;
     }
     false
@@ -1273,38 +1311,23 @@ fn collect_arm_special_modified_regs(
 fn collect_string_modified_regs(isa: CpuIsa, mnemonic: &str, out: &mut BTreeSet<String>) -> bool {
     if (mnemonic.contains("movs") && !mnemonic.contains("movsx")) || mnemonic.contains("cmps") {
         for r in ["si", "di"] {
-            let fam = canonical_reg_family(isa, r);
-            if !fam.is_empty() {
-                out.insert(fam);
-            }
+            insert_reg_family(isa, r, out);
         }
         if mnemonic.starts_with("rep") {
-            let c = canonical_reg_family(isa, "cx");
-            if !c.is_empty() {
-                out.insert(c);
-            }
+            insert_reg_family(isa, "cx", out);
         }
         return true;
     }
     if mnemonic.contains("stos") || mnemonic.contains("scas") {
-        let di = canonical_reg_family(isa, "di");
-        if !di.is_empty() {
-            out.insert(di);
-        }
+        insert_reg_family(isa, "di", out);
         if mnemonic.starts_with("rep") {
-            let c = canonical_reg_family(isa, "cx");
-            if !c.is_empty() {
-                out.insert(c);
-            }
+            insert_reg_family(isa, "cx", out);
         }
         return true;
     }
     if mnemonic.contains("lods") {
         for r in ["ax", "si"] {
-            let fam = canonical_reg_family(isa, r);
-            if !fam.is_empty() {
-                out.insert(fam);
-            }
+            insert_reg_family(isa, r, out);
         }
         return true;
     }
@@ -2300,6 +2323,15 @@ fn check_ne_purity(file_label: &str, isa: CpuIsa, bytes: &[u8]) -> Result<(), To
                         .into(),
                 });
             }
+            if ne_expver > 0x0104 {
+                return Err(ToolError::AbiLint {
+                    span: SourceSpan::new(file_label, 1, 1),
+                    proc_name: "<ne16>".into(),
+                    message: format!(
+                        "8086 universal NE binary must set expWinVer <= 1.04 for Windows 1.0..3.2 compatibility (got 0x{ne_expver:04X})"
+                    ),
+                });
+            }
         }
         CpuIsa::X86_286 => {
             if (ne_flags & 0x0008) == 0 || (ne_flagsothers & 0x02) == 0 || ne_expver < 0x0300 {
@@ -2424,10 +2456,8 @@ pub fn lint_directory(dir: &Path) -> Result<usize, ToolError> {
     for f in &files {
         let rel = f
             .strip_prefix(dir)
-            .map_or_else(
-                |_| f.to_string_lossy().into_owned(),
-                |p| p.to_string_lossy().into_owned(),
-            )
+            .unwrap_or(f)
+            .to_string_lossy()
             .replace(92 as char, "/");
         verify_fat83_rel_path(&rel)?;
         let text = fs::read_to_string(f)?;
@@ -2550,6 +2580,10 @@ where
     W: Write,
 {
     let cli_items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    run_cli_inner(&cli_items, out)
+}
+
+fn run_cli_inner(cli_items: &[String], out: &mut dyn Write) -> Result<(), ToolError> {
     if cli_items.len() < 3 {
         return Err(ToolError::CliUsage {
             message: "usage: asm-lint --dir <dir> | --equiv <name> <f1> <f2>... | --budget <file> <max> | --purity <isa> <file>".into(),
@@ -2560,10 +2594,10 @@ where
         "--dir" => {
             let dir = PathBuf::from(&cli_items[2]);
             let count = lint_directory(&dir)?;
-            writeln!(
-                out,
-                "asm-lint: {count} modules passed 100% doc, CFG, stack, ABI, and ISA purity gates"
-            )?;
+            let msg = format!(
+                "asm-lint: {count} modules passed 100% doc, CFG, stack, ABI, and ISA purity gates\n"
+            );
+            out.write_all(msg.as_bytes())?;
             Ok(())
         }
         "--equiv" => {
@@ -2583,12 +2617,12 @@ where
                 .map(|(n, b)| (n.as_str(), b.as_slice()))
                 .collect();
             verify_binary_equivalence(artifact, &refs)?;
-            writeln!(
-                out,
-                "asm-lint: `{artifact}` instruction-equivalent across {} assembler builds ({} code bytes)",
+            let msg = format!(
+                "asm-lint: `{artifact}` instruction-equivalent across {} assembler builds ({} code bytes)\n",
                 refs.len(),
                 extract_code_payload(refs[0].1).len()
-            )?;
+            );
+            out.write_all(msg.as_bytes())?;
             Ok(())
         }
         "--budget" => {
@@ -2600,13 +2634,13 @@ where
             let data = fs::read(&cli_items[2])?;
             let limit: usize = cli_items[3].parse()?;
             verify_size_budget(&cli_items[2], data.len(), limit)?;
-            writeln!(
-                out,
-                "asm-lint: `{}` size {} bytes <= {} byte budget",
+            let msg = format!(
+                "asm-lint: `{}` size {} bytes <= {} byte budget\n",
                 cli_items[2],
                 data.len(),
                 limit
-            )?;
+            );
+            out.write_all(msg.as_bytes())?;
             Ok(())
         }
         "--purity" => {
@@ -2615,16 +2649,18 @@ where
                     message: "--purity requires `<isa> <file>`".into(),
                 });
             }
-            let isa = CpuIsa::parse(&cli_items[2]).ok_or_else(|| ToolError::CliUsage {
-                message: format!("unknown ISA `{}`", cli_items[2]),
-            })?;
+            let Some(isa) = CpuIsa::parse(&cli_items[2]) else {
+                return Err(ToolError::CliUsage {
+                    message: format!("unknown ISA `{}`", cli_items[2]),
+                });
+            };
             let data = fs::read(&cli_items[3])?;
             verify_binary_purity(&cli_items[3], isa, &data)?;
-            writeln!(
-                out,
-                "asm-lint: `{}` passed compiled `{isa}` binary purity & ABI gate",
+            let msg = format!(
+                "asm-lint: `{}` passed compiled `{isa}` binary purity & ABI gate\n",
                 cli_items[3]
-            )?;
+            );
+            out.write_all(msg.as_bytes())?;
             Ok(())
         }
         other => Err(ToolError::CliUsage {
@@ -2924,26 +2960,8 @@ mod tests {
         fs::create_dir_all(tmp.join("dos16"))?;
         fs::write(tmp.join("tc/raw.inc"), "RAW_NATIVE")?;
         fs::write(tmp.join("dos16/note.txt"), "skip")?;
-        fs::write(
-            tmp.join("dos16/ok.asm"),
-            ";; @file ok.asm
-;; @isa 8086
-;; @desc ok
-@cpu 8086
-@format com
-;; @proc p
-;; @abi d
-;; @in n
-;; @out n
-;; @err n
-;; @clobbers none
-;; @desc p
-@proc p
-@data db tbl, 1
-ret
-@endproc
-",
-        )?;
+        let ok_asm = ";; @file ok.asm\n;; @isa 8086\n;; @desc ok\n@cpu 8086\n@format com\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers none\n;; @desc p\n@proc p\n@data db tbl, 1\nret\n@endproc\n";
+        fs::write(tmp.join("dos16/ok.asm"), ok_asm)?;
 
         let mut out = Vec::new();
         run_cli(["asm-lint", "--dir", &tmp.to_string_lossy()], &mut out)?;
@@ -2952,36 +2970,26 @@ ret
         let b2 = tmp.join("b2.bin");
         fs::write(&b1, [0xEB_u8, 0xFE])?;
         fs::write(&b2, [0xEB_u8, 0xFE])?;
-        run_cli(
-            [
-                "asm-lint",
-                "--equiv",
-                "TEST.COM",
-                &b1.to_string_lossy(),
-                &b2.to_string_lossy(),
-            ],
-            &mut out,
-        )?;
-        run_cli(
-            ["asm-lint", "--budget", &b1.to_string_lossy(), "16"],
-            &mut out,
-        )?;
+        let b1s = b1.to_string_lossy().into_owned();
+        let b2s = b2.to_string_lossy().into_owned();
+        let eq_args = ["asm-lint", "--equiv", "TEST.COM", &b1s, &b2s];
+        run_cli(eq_args, &mut out)?;
+        let bg_args = ["asm-lint", "--budget", &b1s, "16"];
+        run_cli(bg_args, &mut out)?;
 
         // Error CLI modes
         assert!(run_cli(["asm-lint"], &mut out).is_err());
         assert!(run_cli(["asm-lint", "--equiv", "A", "only_one"], &mut out).is_err());
         assert!(run_cli(["asm-lint", "--budget", "only_one"], &mut out).is_err());
+        assert!(run_cli(["asm-lint", "--purity", "only_one"], &mut out).is_err());
+        assert!(run_cli(["asm-lint", "--purity", "bad_isa", &b1s], &mut out).is_err());
+        let pur_args = ["asm-lint", "--purity", "8086", &b1s];
+        run_cli(pur_args, &mut out)?;
         assert!(run_cli(["asm-lint", "--unknown", "x"], &mut out).is_err());
 
         // Non-include without @cpu error in lint_directory
-        fs::write(
-            tmp.join("dos16/nocpu.asm"),
-            ";; @file n.asm
-;; @isa 8086
-;; @desc n
-@format com
-",
-        )?;
+        let nocpu_asm = ";; @file n.asm\n;; @isa 8086\n;; @desc n\n@format com\n";
+        fs::write(tmp.join("dos16/nocpu.asm"), nocpu_asm)?;
         assert!(lint_directory(&tmp).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
@@ -2990,22 +2998,13 @@ ret
 
     #[test]
     fn normalized_equiv_and_binary_purity_gates() -> Result<(), ToolError> {
-        // 8086 `mov ax, bx` in NASM/FASM (89 D8) vs JWasm (8B C3) + `test ax, bx` (85 D8 vs 85 C3)
-        verify_binary_equivalence(
-            "MOV_MOD11",
-            &[
-                ("nasm", &[0x89, 0xD8, 0x85, 0xD8]),
-                ("jwasm", &[0x8B, 0xC3, 0x85, 0xC3]),
-            ],
-        )?;
-        // x64 `mov rbx, r8` (4C 89 C3) vs (49 8B D8)
-        verify_binary_equivalence(
-            "X64_REX_MOD11",
-            &[
-                ("nasm", &[0x4C, 0x89, 0xC3]),
-                ("jwasm", &[0x49, 0x8B, 0xD8]),
-            ],
-        )?;
+        let mod11_pair: &[(&str, &[u8])] = &[
+            ("nasm", &[0x89, 0xD8, 0x85, 0xD8]),
+            ("jwasm", &[0x8B, 0xC3, 0x85, 0xC3]),
+        ];
+        verify_binary_equivalence("MOV_MOD11", mod11_pair)?;
+        let rex_pair: &[(&str, &[u8])] = &[("nasm", &[0x4C, 0x89, 0xC3]), ("jwasm", &[0x49, 0x8B, 0xD8])];
+        verify_binary_equivalence("X64_REX_MOD11", rex_pair)?;
 
         // Synthetic minimal PE32+ image with .text and .pdata check
         let mut pe = vec![0_u8; 512];
@@ -3096,6 +3095,161 @@ ret
             .is_err()
         );
         let _ = fs::remove_file(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_cfg_abi_and_clobber_edge_cases() -> Result<(), ToolError> {
+        let valid_cases = [
+            ";; @file f.asm\n;; @isa 8086\n;; @desc d\n@cpu 8086\n@format com\n;; @proc e\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers none\n;; @desc d\n@proc e\n@endproc\n",
+            ";; @file f.asm\n;; @isa 286\n;; @desc d\n@cpu 286\n@format bin16\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers ax, bx, cx, dx, si, di\n;; @desc d\n@proc p\nenter 4, 0\npush es\nsub sp, 0x04\nadd sp, 0X04\nint 0x25\nadd sp, 2\ndiv cx\ncmpsb\nscasb\nstosb\ncall unknown_ext\npush ax\npush bx\ncall far ext_p4\njz ext_lbl\npop es\nleave\nret\n@res byte pad, 1\n@endproc\n",
+            ";; @file f.asm\n;; @isa 386\n;; @desc d\n@cpu 386\n@format coff32\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers eax, edx\n;; @desc d\n@proc p\nenter 4, 0\ncdq\npush eax\ncall _Bar@4\nleave\nret\n@endproc\n",
+            ";; @file f.asm\n;; @isa x64\n;; @desc d\n@cpu x64\n@format coff64\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers rax, rdx, r8\n;; @desc d\n@proc p\nenter 0, 0\npush rbp\npush rsi\npush rdi\nmov sil, 1\nmov dil, 2\nmov bpl, 3\nmov spl, 4\nmov r8d, 5\ninc dword [rel rsym]\ncqo\npop rdi\npop rsi\npop rbp\nleave\nret\n@endproc\n",
+            ";; @file f.asm\n;; @isa armv7\n;; @desc d\n@cpu armv7\n@format armv7_pe\n@extern __imp_GetVersion, dword\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers r0, r1, r2, r3, r12, lr\n;; @desc d\n@proc p\npush {r4, lr}\nitt eq\nmoveq r0, #0\nmoveq r1, #0\numull r0, r1, r2, r3\nmrc p15, 0, r2, c0, c0, 0\nstr r0, [r1]\ncall_iat __imp_GetVersion\npop {r4, lr}\nbx lr\n@endproc\n",
+            ";; @file f.asm\n;; @isa arm64\n;; @desc d\n@cpu arm64\n@format arm64_pe\n@extern __imp_GetVersion, qword\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x30\n;; @desc d\n@proc p\nstp fp, lr, [sp, #-16]!\ncall_iat __imp_GetVersion\nblr x9\nstr x0, [x1]\nldp fp, lr, [sp], #16\nret\n@endproc\n",
+        ];
+        for ok_src in valid_cases {
+            check_src(ok_src)?;
+        }
+
+        let bad_cases = [
+            // stack_alloc = 8 passes 16B alignment (8 + 8 = 16) then fails < 32B shadow space!
+            ";; @file f.asm\n;; @isa x64\n;; @desc d\n@cpu x64\n@format coff64\n@extern __imp_GetVersion, qword\n;; @proc p\n;; @abi w\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers rax, rcx, rdx, r8, r9, r10, r11\n;; @desc d\n@proc_frame p, 8\ncall qword [rel __imp_GetVersion]\n@epilog_ret\n@endproc\n",
+            // non-zero stack delta before @epilog_ret
+            ";; @file f.asm\n;; @isa x64\n;; @desc d\n@cpu x64\n@format coff64\n;; @proc p\n;; @abi w\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers none\n;; @desc d\n@proc_frame p, 40\npush rax\n@epilog_ret\n@endproc\n",
+            ";; @file f.asm\n;; @isa x64\n;; @desc d\n@cpu x64\n@format coff64\n@extern __imp_GetVersion, qword\n;; @proc p\n;; @abi w\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers rax, rcx, rdx, r8, r9, r10, r11\n;; @desc d\n@proc p\ncall qword [rel __imp_GetVersion]\nret\n@endproc\n",
+            ";; @file f.asm\n;; @isa x64\n;; @desc d\n@cpu x64\n@format coff64\n;; @proc p\n;; @abi w\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers none\n;; @desc d\n@proc_frame p, 16\n@epilog_ret\n@endproc\n",
+            ";; @file f.asm\n;; @isa armv7\n;; @desc d\n@cpu armv7\n@format armv7_pe\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers lr\n;; @desc d\n@proc p\npush {r4}\nbl ext_fn\npop {r4}\nbx lr\n@endproc\n",
+            ";; @file f.asm\n;; @isa arm64\n;; @desc d\n@cpu arm64\n@format arm64_pe\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers x30\n;; @desc d\n@proc p\nsub sp, sp, #8\nbl ext_fn\nadd sp, sp, #8\nret\n@endproc\n",
+            ";; @file f.asm\n;; @isa arm64\n;; @desc d\n@cpu arm64\n@format arm64_pe\nldr_sym32 x18, g_v\n",
+            ";; @file f.asm\n;; @isa arm64\n;; @desc d\n@cpu arm64\n@format arm64_pe\nstr_sym32 w0, x18, g_v\n",
+            ";; @file f.asm\n;; @isa 286\n;; @desc d\n@cpu 286\n@format bin16\nmov ax, [fs:0]\n",
+            ";; @file f.asm\n;; @isa armv7\n;; @desc d\n@cpu armv7\n@format armv7_pe\nittttte eq\n",
+            ";; @file f.asm\n;; @isa 286\n;; @desc d\n@cpu 286\n@format bin16\n;; @proc p\n;; @abi win16\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers none\n;; @desc d\n@proc p\nmov word [cs:0], ax\nret\n@endproc\n",
+            ";; @file f.asm\n;; @isa 8086\n;; @desc d\n@cpu 8086\n@format com\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers none\n;; @desc d\n@proc p\njmp .a\n.b:\n@align 2\nret\n.a:\npush ax\njz .b\npop ax\njmp .b\n@endproc\n",
+        ];
+        for bad_src in bad_cases {
+            assert!(check_src(bad_src).is_err(), "expected failure for:\n{bad_src}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_container_purity_edge_cases() -> Result<(), ToolError> {
+        assert_eq!(canonical_reg_family(CpuIsa::X86_64, "rsym"), "");
+        assert_eq!(extract_dos_mz_payload(b"short"), b"short");
+        assert_eq!(extract_code_payload(b"MZ_short_32_bytes_0123456789ABCD"), b"MZ_short_32_bytes_0123456789ABCD");
+        let mut mz = vec![0_u8; 48];
+        mz[0..2].copy_from_slice(b"MZ");
+        mz[8..10].copy_from_slice(&10_u16.to_le_bytes());
+        assert_eq!(extract_code_payload(&mz).len(), 48);
+        mz[8..10].copy_from_slice(&2_u16.to_le_bytes());
+        mz[32] = 0xC3;
+        assert_eq!(extract_code_payload(&mz), &[0xC3]);
+        mz[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        assert_eq!(extract_code_payload(&mz), &[0xC3]);
+
+        // NE purity & out-of-bounds segment payload fallback
+        let mut ne = vec![0_u8; 256];
+        ne[0..2].copy_from_slice(b"MZ");
+        ne[0x3C..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+        ne[0x40..0x42].copy_from_slice(b"NE");
+        assert_eq!(extract_code_payload(&ne).len(), 256); // ne_cseg == 0 -> line 1408!
+        assert!(verify_binary_purity("ne_small", CpuIsa::X86_8086, &ne).is_err());
+        ne[0x40 + 0x10..0x40 + 0x12].copy_from_slice(&0x1000_u16.to_le_bytes());
+        ne[0x40 + 0x12..0x40 + 0x14].copy_from_slice(&0x1000_u16.to_le_bytes());
+        ne[0x40 + 0x1C..0x40 + 0x1E].copy_from_slice(&32_u16.to_le_bytes()); // 32 segs -> OOB seg loop!
+        ne[0x40 + 0x22..0x40 + 0x24].copy_from_slice(&0x40_u16.to_le_bytes());
+        ne[0x80..0x82].copy_from_slice(&50_u16.to_le_bytes());
+        assert_eq!(extract_code_payload(&ne).len(), 256);
+        ne[0x40 + 0x0C..0x40 + 0x0E].copy_from_slice(&0x0008_u16.to_le_bytes());
+        assert!(verify_binary_purity("ne_8086_pm", CpuIsa::X86_8086, &ne).is_err());
+        ne[0x40 + 0x0C..0x40 + 0x0E].copy_from_slice(&0_u16.to_le_bytes());
+        ne[0x40 + 0x3E..0x40 + 0x40].copy_from_slice(&0x0300_u16.to_le_bytes());
+        assert!(verify_binary_purity("ne_8086_ver", CpuIsa::X86_8086, &ne).is_err());
+        assert!(verify_binary_purity("ne_286_no_pm", CpuIsa::X86_286, &ne).is_err());
+        ne[0x40 + 0x0C..0x40 + 0x0E].copy_from_slice(&0x0008_u16.to_le_bytes());
+        ne[0x40 + 0x37] = 0x02;
+        assert!(verify_binary_purity("ne_286_nodisc", CpuIsa::X86_286, &ne).is_err());
+        ne[0x80 + 12..0x80 + 14].copy_from_slice(&0x1000_u16.to_le_bytes());
+        verify_binary_purity("ne_286_ok", CpuIsa::X86_286, &ne)?;
+        assert!(verify_binary_purity("ne_ia32", CpuIsa::Ia32, &ne).is_err());
+
+        // PE section extraction bounds + ARMv4/v7/64/8086 purity errors
+        let mut pe_arm = vec![0_u8; 512];
+        pe_arm[0..2].copy_from_slice(b"MZ");
+        pe_arm[0x3C..0x40].copy_from_slice(&0x80_u32.to_le_bytes());
+        pe_arm[0x80..0x84].copy_from_slice(b"PE\0\0");
+        pe_arm[0x84..0x86].copy_from_slice(&0x01C0_u16.to_le_bytes());
+        pe_arm[0x86..0x88].copy_from_slice(&20_u16.to_le_bytes());
+        pe_arm[0x80 + 20..0x80 + 22].copy_from_slice(&224_u16.to_le_bytes());
+        let sec0 = 0x80 + 24 + 224;
+        pe_arm[sec0..sec0 + 4].copy_from_slice(b"CODE");
+        pe_arm[sec0 + 16..sec0 + 20].copy_from_slice(&8_u32.to_le_bytes());
+        pe_arm[sec0 + 20..sec0 + 24].copy_from_slice(&9999_u32.to_le_bytes());
+        pe_arm[sec0 + 36..sec0 + 40].copy_from_slice(&0x20_u32.to_le_bytes());
+        assert_eq!(extract_code_payload(&pe_arm).len(), 512);
+        assert!(verify_binary_purity("pe_8086", CpuIsa::X86_8086, &pe_arm).is_err());
+        assert!(verify_binary_purity("v4_bad", CpuIsa::ArmV4, &pe_arm).is_err());
+        pe_arm[0x84..0x86].copy_from_slice(&0x01C4_u16.to_le_bytes());
+        assert!(verify_binary_purity("v7_sub", CpuIsa::ArmV7, &pe_arm).is_err());
+        pe_arm[0x80 + 24 + 48..0x80 + 24 + 50].copy_from_slice(&6_u16.to_le_bytes());
+        pe_arm[0x80 + 24 + 50..0x80 + 24 + 52].copy_from_slice(&2_u16.to_le_bytes());
+        pe_arm[0x80 + 24 + 68..0x80 + 24 + 70].copy_from_slice(&3_u16.to_le_bytes());
+        assert!(verify_binary_purity("v7_dll", CpuIsa::ArmV7, &pe_arm).is_err());
+        pe_arm[0x84..0x86].copy_from_slice(&0xAA64_u16.to_le_bytes());
+        assert!(verify_binary_purity("a64_sub", CpuIsa::Arm64, &pe_arm).is_err());
+        pe_arm[0x80 + 24 + 48..0x80 + 24 + 50].copy_from_slice(&10_u16.to_le_bytes());
+        pe_arm[0x80 + 24 + 50..0x80 + 24 + 52].copy_from_slice(&0_u16.to_le_bytes());
+        assert!(verify_binary_purity("a64_dll", CpuIsa::Arm64, &pe_arm).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn exhaustive_stream_equiv_and_workspace_alignment() -> Result<(), ToolError> {
+        assert!(!is_equiv_x86_sib_scale1(0x58, 0x03));
+        assert!(!is_equiv_x86_mod11_pair(0x89, 0xC0, 0x8B, 0xC3));
+        assert!(verify_ia32_stream_equiv("t", "a", &[0x0F, 0xBA, 0xE0], "b", &[0xC3]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0xB8, 1], "b", &[0xC3]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0xC3], "b", &[0x81, 0xC0, 1]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0x8B, 0x80, 1], "b", &[0xC3]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0x90, 0xC3], "b", &[0xC3]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0xEB, 0x00, 0xC3], "b", &[0x66, 0x90, 0xC3]).is_err());
+        let ia32_s1: &[u8] = &[0x68, 0x00, 0x10, 0x40, 0x00, 0xC8, 4, 0, 0, 0xC2, 4, 0, 0xE2, 0, 0x0F, 0x84, 0, 0, 0, 0, 0x0F, 0xBA, 0xE0, 1, 0x0F, 0xAF, 0xC3, 0x8D, 0x04, 0x28, 0x8D, 0x04, 0x18, 0x66, 0x89, 0xD8, 0xC3];
+        let ia32_s2: &[u8] = &[0x68, 0x00, 0x10, 0x40, 0x00, 0xC8, 4, 0, 0, 0xC2, 4, 0, 0xE2, 0, 0x0F, 0x84, 0, 0, 0, 0, 0x0F, 0xBA, 0xE0, 1, 0x0F, 0xAF, 0xC3, 0x8D, 0x44, 0x05, 0, 0x8D, 0x04, 0x03, 0x66, 0x8B, 0xC3, 0xC3];
+        verify_ia32_stream_equiv("ia32_eq", "n", ia32_s1, "j", ia32_s2)?;
+        let raw_a: &[u8] = &[0xFF, 0x15, 1, 0, 0, 0, 0x8D, 0x04, 0x18];
+        let raw_b: &[u8] = &[0xFF, 0x15, 9, 0, 0, 0, 0x8D, 0x04, 0x03];
+        verify_binary_equivalence("raw_ff15_sib", &[("a", raw_a), ("b", raw_b)])?;
+
+        let dot = Path::new(".");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap_or(dot);
+        assert!(lint_directory(&root.join("asm"))? >= 239);
+        verify_fat83_rel_path("")?;
+        assert!(verify_fat83_rel_path("dos16/a/b/c.asm").is_err());
+        assert!(verify_fat83_rel_path("win16/wincmd_pif.asm").is_err());
+        let b = root.join("build");
+        for (lbl, r1, r2) in [
+            ("WINCMD16.EXE", "nasm/win16/WINCMD16.EXE", "fasm/win16/WINCMD16.EXE"),
+            ("WINCMDMZ.EXE", "fasm/dos16/WINCMDMZ.EXE", "jwasm/dos16/WINCMDMZ.EXE"),
+            ("WINCMD32.EXE", "nasm/x86_32/WINCMD32.EXE", "jwasm/x86_32/WINCMD32.EXE"),
+            ("WINCMD64.EXE", "nasm/x86_64/WINCMD64.EXE", "fasm/x86_64/WINCMD64.EXE"),
+        ] {
+            let d1 = fs::read(b.join(r1))?;
+            let d2 = fs::read(b.join(r2))?;
+            let pair: &[(&str, &[u8])] = &[(r1, &d1), (r2, &d2)];
+            verify_binary_equivalence(lbl, pair)?;
+        }
+        for (isa, rel) in [
+            (CpuIsa::X86_8086, "nasm/win16/WINCMD16.EXE"),
+            (CpuIsa::X86_286, "nasm/win16/WINCMD286.EXE"),
+            (CpuIsa::ArmV4, "fasmarm/arm32/WINCMD_ARMV4.EXE"),
+            (CpuIsa::ArmV7, "fasmarm/arm32/WINCMD_ARM32.EXE"),
+            (CpuIsa::Arm64, "fasmarm/arm64/WINCMD_ARM64.EXE"),
+        ] {
+            let d = fs::read(b.join(rel))?;
+            verify_binary_purity(rel, isa, &d)?;
+        }
         Ok(())
     }
 }

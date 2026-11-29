@@ -460,3 +460,93 @@ pub fn verify_x64_stream_equiv(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x64_pe_header_and_decoder_opcode_coverage() -> Result<(), ToolError> {
+        assert!(!is_x64_pe_image(b"short"));
+        let mut pe = vec![0_u8; 128];
+        pe[0..2].copy_from_slice(b"MZ");
+        pe[0x3C..0x40].copy_from_slice(&200_u32.to_le_bytes());
+        assert!(!is_x64_pe_image(&pe));
+        pe[0x3C..0x40].copy_from_slice(&0x40_u32.to_le_bytes());
+        pe[0x40..0x44].copy_from_slice(b"PE\0\0");
+        pe[0x44..0x46].copy_from_slice(&0x8664_u16.to_le_bytes());
+        assert!(is_x64_pe_image(&pe));
+
+        // Truncated ModRM / imm / fixed streams return Err on base and other
+        assert!(verify_x64_stream_equiv("t", "a", &[0x8B, 0x80, 0x01], "b", &[0xC3]).is_err());
+        assert!(verify_x64_stream_equiv("t", "a", &[0xC3], "b", &[0x81, 0xC0, 0x01]).is_err());
+        assert!(verify_x64_stream_equiv("t", "a", &[0xB8, 0x01], "b", &[0xC3]).is_err());
+        assert!(verify_x64_stream_equiv("t", "a", &[0x8B, 0x04], "b", &[0xC3]).is_err());
+
+        // Instruction count mismatch
+        assert!(verify_x64_stream_equiv("t", "a", &[0x90, 0xC3], "b", &[0xC3]).is_err());
+        // Instruction kind mismatch & byte mismatch
+        assert!(verify_x64_stream_equiv("t", "a", &[0xEB, 0x00, 0xC3], "b", &[0x66, 0x90, 0xC3]).is_err());
+        assert!(verify_x64_stream_equiv("t", "a", &[0x90, 0xC3], "b", &[0xCC, 0xC3]).is_err());
+
+        // Rich stream covering prefixes, REX, 0F (Jcc, SYSCALL, BT imm8), LOOP/JRCXZ, CALL, JMP,
+        // RET imm16, ENTER, MOV imm64, ADD imm16, F6/F7 TEST, SIB disp32/disp8, RIP-rel, trailing RET+NOP+0xCC
+        let s1: &[u8] = &[
+            0x66, 0xF3, 0x90, // 66 + F3 prefix + NOP
+            0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8, // mov rax, imm64
+            0x66, 0x05, 0x34, 0x12, // add ax, imm16
+            0x04, 0x01, // add al, 1
+            0xC2, 0x08, 0x00, // ret 8
+            0xC8, 0x10, 0x00, 0x00, // enter 16, 0
+            0x0F, 0x05, // syscall
+            0x0F, 0xBA, 0xE0, 0x03, // bt eax, 3
+            0x0F, 0x84, 0x00, 0x00, 0x00, 0x00, // je +0
+            0x75, 0x00, // jne +0
+            0xEB, 0x00, // jmp short +0
+            0xE9, 0x00, 0x00, 0x00, 0x00, // jmp near +0
+            0xE8, 0x00, 0x00, 0x00, 0x00, // call +0
+            0xE2, 0x00, // loop +0
+            0xF6, 0xC0, 0x01, // test al, 1
+            0xF7, 0xC0, 1, 0, 0, 0, // test eax, 1
+            0x80, 0xC0, 0x02, // add al, 2
+            0x81, 0xC0, 1, 0, 0, 0, // add eax, 1
+            0x8B, 0x04, 0x25, 0, 0x10, 0, 0, // mov eax, [disp32] (SIB md=0 base=5)
+            0x8B, 0x40, 0x08, // mov eax, [rax+8] (md=1)
+            0x8B, 0x80, 0, 1, 0, 0, // mov eax, [rax+256] (md=2)
+            0x8B, 0x05, 0x10, 0, 0, 0, // mov eax, [rip+0x10]
+            0xC3, 0x90, 0xCC, 0x00, // ret + trailing nop/int3/zero padding
+        ];
+        let mut s2 = s1[..s1.len() - 3].to_vec();
+        let rip_disp_pos = s2.len() - 5;
+        s2[rip_disp_pos] = 0x40; // different RIP displacement still matches!
+        verify_x64_stream_equiv("rich", "nasm", s1, "fasm", &s2)?;
+        verify_x64_stream_equiv("empty", "nasm", &[0x00, 0xCC], "fasm", &[])
+    }
+
+    #[test]
+    fn x64_mod11_cdqe_and_sib_equivalence_rules() -> Result<(), ToolError> {
+        // 0x66 mod=11 swap, cdqe <-> movsxd (both directions), REX mod=11 swap
+        verify_x64_stream_equiv("w16_mod11", "n", &[0x66, 0x89, 0xD8, 0xC3], "j", &[0x66, 0x8B, 0xC3, 0xC3])?;
+        verify_x64_stream_equiv("cdqe_a", "n", &[0x48, 0x98, 0xC3], "j", &[0x48, 0x63, 0xC0, 0xC3])?;
+        verify_x64_stream_equiv("cdqe_b", "n", &[0x48, 0x63, 0xC0, 0xC3], "j", &[0x48, 0x98, 0xC3])?;
+        verify_x64_stream_equiv("rex_mod11", "n", &[0x4C, 0x89, 0xC3, 0xC3], "j", &[0x49, 0x8B, 0xD8, 0xC3])?;
+
+        // Scale-1 SIB index/base swap (with REX and without REX) and rbp disp8=0 asymmetric encoding
+        verify_x64_stream_equiv("sib_no_rex", "n", &[0x8D, 0x04, 0x18, 0xC3], "j", &[0x8D, 0x04, 0x03, 0xC3])?;
+        verify_x64_stream_equiv("sib_rex", "n", &[0x48, 0x8D, 0x04, 0x18, 0xC3], "j", &[0x48, 0x8D, 0x04, 0x03, 0xC3])?;
+        verify_x64_stream_equiv("sib_0f", "n", &[0x0F, 0xAF, 0x04, 0x18, 0xC3], "j", &[0x0F, 0xAF, 0x04, 0x03, 0xC3])?;
+        verify_x64_stream_equiv("rbp_sh_lg", "n", &[0x8D, 0x04, 0x28, 0xC3], "j", &[0x8D, 0x44, 0x05, 0x00, 0xC3])?;
+        verify_x64_stream_equiv("rbp_lg_sh", "n", &[0x8D, 0x44, 0x05, 0x00, 0xC3], "j", &[0x8D, 0x04, 0x28, 0xC3])?;
+
+        // Negative SIB equivalence cases: REX.W mismatch, scale!=1, idx==4, unswapped regs, disp32 len diff
+        assert!(!is_equiv_x64_sib_scale1(&[0x90], &[0x90]));
+        assert!(!is_equiv_x64_sib_scale1(&[0x48, 0x8D, 0x04, 0x18], &[0x8D, 0x04, 0x03]));
+        assert!(!is_equiv_x64_sib_scale1(&[0x48, 0x90], &[0x48, 0x90]));
+        assert!(!is_equiv_x64_sib_scale1(&[0x0F, 0x05, 0x90], &[0x0F, 0x0B, 0x90]));
+        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x20], &[0x8D, 0x04, 0x03])); // idx == 4
+        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x18], &[0x8D, 0x04, 0x58])); // s2 scale == 2
+        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x18], &[0x8D, 0x04, 0x11])); // regs not swapped
+        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x28], &[0x8D, 0x84, 0x05, 0, 0, 0, 0]));
+        Ok(())
+    }
+}

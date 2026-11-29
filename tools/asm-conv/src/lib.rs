@@ -2,6 +2,8 @@
 //! (`NASM`, `FASM`, `JWasm`, `FASMARM`, `LLVM-MC`, and `ARMASM`).
 
 pub mod ast;
+pub mod backend;
+pub mod container;
 pub mod lower;
 pub mod parser;
 
@@ -69,98 +71,101 @@ pub fn convert_tree(in_dir: &Path, out_dir: &Path) -> Result<usize, ToolError> {
     files.sort();
 
     let mut parsed_map: BTreeMap<String, CanonicalModule> = BTreeMap::new();
-    let mut ordered_rels: Vec<(PathBuf, String)> = Vec::new();
 
     for full_path in files {
         let rel = full_path
             .strip_prefix(in_dir)
-            .map_err(|_| ToolError::CliUsage {
-                message: format!("failed to strip prefix `{}`", in_dir.display()),
-            })?
+            .unwrap_or(&full_path)
             .to_path_buf();
         let display_rel = normalize_slash_path(&rel);
         let content = fs::read_to_string(&full_path)?;
         let module = parser::parse_canonical(&display_rel, &content)?;
-        parsed_map.insert(display_rel.clone(), module);
-        ordered_rels.push((rel, display_rel));
+        parsed_map.insert(display_rel, module);
     }
 
     let mut generated = 0_usize;
-    for (rel, key) in &ordered_rels {
-        let Some(module) = parsed_map.get(key) else {
-            continue;
-        };
-        let ordered_frames = if module.format == BinaryFormat::Coff64 {
-            let mut frames = Vec::new();
-            let mut visited = BTreeSet::new();
-            collect_win64_frames_ordered(key, module, &parsed_map, &mut visited, &mut frames);
-            Some(frames)
-        } else if matches!(
-            module.format,
-            BinaryFormat::ArmV4Pe | BinaryFormat::ArmV7Pe | BinaryFormat::Arm64Pe
-        ) {
-            let mut procs = Vec::new();
-            let mut visited = BTreeSet::new();
-            collect_arm_procs_ordered(key, module, &parsed_map, &mut visited, &mut procs);
-            Some(procs)
-        } else {
-            None
-        };
-
-        let direct_pe_module = if matches!(
-            module.format,
-            BinaryFormat::Coff32
-                | BinaryFormat::Coff64
-                | BinaryFormat::ArmV4Pe
-                | BinaryFormat::ArmV7Pe
-                | BinaryFormat::Arm64Pe
-        ) {
-            Some(with_transitive_externs(key, module, &parsed_map))
-        } else {
-            None
-        };
-
-        for &target in applicable_targets(module) {
-            let eff_mod = if target == TargetAssembler::FasmArm
-                || (target == TargetAssembler::Fasm && module.format == BinaryFormat::Coff64)
-            {
-                direct_pe_module.as_ref().unwrap_or(module)
-            } else {
-                module
-            };
-            let lowered =
-                lower::lower_module_with_frames(eff_mod, ordered_frames.as_deref(), target)?;
-            let dst = out_dir.join(target.slug()).join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dst, lowered)?;
-            generated += 1;
-        }
-
-        if key.starts_with("x86_32/") || key.starts_with("inc/") {
-            let eff_mod = direct_pe_module.as_ref().unwrap_or(module);
-            let lowered = lower::lower_module_fasm_pe32(eff_mod)?;
-            let dst = out_dir.join("fasm-pe32").join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dst, lowered)?;
-            generated += 1;
-        }
-
-        if key.starts_with("x86_64/") || key.starts_with("inc/") {
-            let lowered = lower::lower_module_fasm_coff64(module, ordered_frames.as_deref())?;
-            let dst = out_dir.join("fasm-coff").join(rel);
-            if let Some(parent) = dst.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            fs::write(&dst, lowered)?;
-            generated += 1;
-        }
+    for (key, module) in &parsed_map {
+        generated += emit_converted_module(Path::new(key), key, module, &parsed_map, out_dir)?;
     }
 
     Ok(generated)
+}
+
+fn emit_converted_module(
+    rel: &Path,
+    key: &str,
+    module: &CanonicalModule,
+    parsed_map: &BTreeMap<String, CanonicalModule>,
+    out_dir: &Path,
+) -> Result<usize, ToolError> {
+    let mut generated = 0_usize;
+    let ordered_frames = if module.format == BinaryFormat::Coff64 {
+        let mut frames = Vec::new();
+        let mut visited = BTreeSet::new();
+        collect_win64_frames_ordered(key, module, parsed_map, &mut visited, &mut frames);
+        Some(frames)
+    } else if matches!(
+        module.format,
+        BinaryFormat::ArmV4Pe | BinaryFormat::ArmV7Pe | BinaryFormat::Arm64Pe
+    ) {
+        let mut procs = Vec::new();
+        let mut visited = BTreeSet::new();
+        collect_arm_procs_ordered(key, module, parsed_map, &mut visited, &mut procs);
+        Some(procs)
+    } else {
+        None
+    };
+
+    let direct_pe_module = if matches!(
+        module.format,
+        BinaryFormat::Coff32
+            | BinaryFormat::Coff64
+            | BinaryFormat::ArmV4Pe
+            | BinaryFormat::ArmV7Pe
+            | BinaryFormat::Arm64Pe
+    ) {
+        Some(with_transitive_externs(key, module, parsed_map))
+    } else {
+        None
+    };
+
+    for &target in applicable_targets(module) {
+        let eff_mod = if target == TargetAssembler::FasmArm
+            || (target == TargetAssembler::Fasm && module.format == BinaryFormat::Coff64)
+        {
+            direct_pe_module.as_ref().unwrap_or(module)
+        } else {
+            module
+        };
+        let lowered = lower::lower_module_with_frames(eff_mod, ordered_frames.as_deref(), target)?;
+        write_lowered_file(&out_dir.join(target.slug()).join(rel), &lowered)?;
+        generated += 1;
+    }
+
+    if key.starts_with("x86_32/") || key.starts_with("inc/") {
+        let eff_mod = direct_pe_module.as_ref().unwrap_or(module);
+        let lowered = lower::lower_module_fasm_pe32(eff_mod)?;
+        write_lowered_file(&out_dir.join("fasm-pe32").join(rel), &lowered)?;
+        generated += 1;
+    }
+
+    if key.starts_with("x86_64/") || key.starts_with("inc/") {
+        let lowered = lower::lower_module_fasm_coff64(module, ordered_frames.as_deref())?;
+        write_lowered_file(&out_dir.join("fasm-coff").join(rel), &lowered)?;
+        generated += 1;
+    }
+
+    Ok(generated)
+}
+
+fn write_lowered_file(dst: &Path, content: &str) -> Result<(), ToolError> {
+    if let Some(parent) = dst.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(dst, content)?;
+    Ok(())
 }
 
 fn with_transitive_externs(
@@ -203,7 +208,8 @@ fn collect_externs_ordered(
     if !visited.insert(cur_key.to_owned()) {
         return;
     }
-    let parent_dir = Path::new(cur_key).parent().unwrap_or_else(|| Path::new(""));
+    let empty_dir = Path::new("");
+    let parent_dir = Path::new(cur_key).parent().unwrap_or(empty_dir);
     for item in &module.items {
         match item {
             TopItem::Include { path, .. } => {
@@ -247,7 +253,8 @@ fn collect_win64_frames_ordered(
     if !visited.insert(cur_key.to_owned()) {
         return;
     }
-    let parent_dir = Path::new(cur_key).parent().unwrap_or_else(|| Path::new(""));
+    let empty_dir = Path::new("");
+    let parent_dir = Path::new(cur_key).parent().unwrap_or(empty_dir);
     for item in &module.items {
         match item {
             TopItem::Include { path, .. } => {
@@ -283,7 +290,8 @@ fn collect_arm_procs_ordered(
     if !visited.insert(cur_key.to_owned()) {
         return;
     }
-    let parent_dir = Path::new(cur_key).parent().unwrap_or_else(|| Path::new(""));
+    let empty_dir = Path::new("");
+    let parent_dir = Path::new(cur_key).parent().unwrap_or(empty_dir);
     for item in &module.items {
         match item {
             TopItem::Include { path, .. } => {
@@ -339,6 +347,10 @@ where
     W: Write,
 {
     let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    run_cli_inner(&collected, out)
+}
+
+fn run_cli_inner(collected: &[String], out: &mut dyn Write) -> Result<(), ToolError> {
     let mut in_dir: Option<PathBuf> = None;
     let mut out_dir: Option<PathBuf> = None;
     let mut in_file: Option<PathBuf> = None;
@@ -348,20 +360,23 @@ where
     let mut idx = 1_usize;
     while idx < collected.len() {
         let flag = collected[idx].as_str();
-        let val = collected.get(idx + 1).ok_or_else(|| ToolError::CliUsage {
-            message: format!("missing value after `{flag}`"),
-        })?;
+        let Some(val) = collected.get(idx + 1) else {
+            return Err(ToolError::CliUsage {
+                message: format!("missing value after `{flag}`"),
+            });
+        };
         match flag {
             "--in-dir" => in_dir = Some(PathBuf::from(val)),
             "--out-dir" => out_dir = Some(PathBuf::from(val)),
             "--in-file" => in_file = Some(PathBuf::from(val)),
             "--out-file" => out_file = Some(PathBuf::from(val)),
             "--target" => {
-                target = Some(
-                    TargetAssembler::parse(val).ok_or_else(|| ToolError::CliUsage {
+                let Some(parsed_tgt) = TargetAssembler::parse(val) else {
+                    return Err(ToolError::CliUsage {
                         message: format!("unknown target assembler `{val}`"),
-                    })?,
-                );
+                    });
+                };
+                target = Some(parsed_tgt);
             }
             _ => {
                 return Err(ToolError::CliUsage {
@@ -374,25 +389,21 @@ where
 
     if let (Some(id), Some(od)) = (in_dir, out_dir) {
         let count = convert_tree(&id, &od)?;
-        writeln!(out, "asm-conv: generated {count} files in {}", od.display())?;
+        let msg = format!("asm-conv: generated {count} files in {}\n", od.display());
+        out.write_all(msg.as_bytes())?;
         return Ok(());
     }
 
     if let (Some(inf), Some(outf), Some(tgt)) = (in_file, out_file, target) {
         let src = fs::read_to_string(&inf)?;
         let lowered = convert_source(&inf.to_string_lossy(), &src, tgt)?;
-        if let Some(parent) = outf.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&outf, lowered)?;
-        writeln!(
-            out,
-            "asm-conv: lowered {} -> {} ({tgt})",
+        write_lowered_file(&outf, &lowered)?;
+        let msg = format!(
+            "asm-conv: lowered {} -> {} ({tgt})\n",
             inf.display(),
             outf.display()
-        )?;
+        );
+        out.write_all(msg.as_bytes())?;
         return Ok(());
     }
 
@@ -840,11 +851,38 @@ ret",
         fs::create_dir_all(in_dir.join("inc"))?;
         fs::create_dir_all(in_dir.join("tc"))?;
         fs::create_dir_all(in_dir.join("dos16"))?;
+        fs::create_dir_all(in_dir.join("x86_32"))?;
+        fs::create_dir_all(in_dir.join("x86_64"))?;
+        fs::create_dir_all(in_dir.join("arm64"))?;
 
         fs::write(in_dir.join("inc/err.inc"), SAMPLE_INC)?;
+        fs::write(
+            in_dir.join("inc/ext.inc"),
+            ";; @file ext.inc\n@extern __imp_ExitProcess, qword\n",
+        )?;
+        fs::write(
+            in_dir.join("x86_64/win64_sub.inc"),
+            ";; @file win64_sub.inc\n@cpu x64\n@include \"../inc/ext.inc\"\n@proc_frame sub64, 32\n    @epilog_ret\n@endproc\n",
+        )?;
+        fs::write(
+            in_dir.join("arm64/arm_sub.inc"),
+            ";; @file arm_sub.inc\n@cpu arm64\n@include \"../inc/ext.inc\"\n@proc helper_fn\n    ret\n@endproc\n",
+        )?;
         fs::write(in_dir.join("tc/ignored.inc"), "@invalid_not_parsed")?;
         fs::write(in_dir.join("dos16/readme.txt"), "ignored")?;
         fs::write(in_dir.join("dos16/wincmd.asm"), SAMPLE_COM3)?;
+        fs::write(
+            in_dir.join("x86_32/app32.asm"),
+            ";; @file app32.asm\n@cpu 386\n@format coff32\n@entry main32\n@section text\n@proc main32\n    ret\n@endproc\n",
+        )?;
+        fs::write(
+            in_dir.join("x86_64/app64.asm"),
+            ";; @file app64.asm\n@cpu x64\n@format coff64\n@entry main64\n@include \"./win64_sub.inc\"\n@include \"./win64_sub.inc\"\n@include \"../tc/ignored.inc\"\n@section text\n@proc_frame main64, 32\n    @epilog_ret\n@endproc\n",
+        )?;
+        fs::write(
+            in_dir.join("arm64/appa64.asm"),
+            ";; @file appa64.asm\n@cpu arm64\n@format arm64_pe\n@entry main_a64\n@include \"./arm_sub.inc\"\n@include \"./arm_sub.inc\"\n@include \"../tc/ignored.inc\"\n@section text\n@proc main_a64\n    ret\n@endproc\n",
+        )?;
 
         let mut buf = Vec::new();
         run_cli(
@@ -882,6 +920,8 @@ ret",
         assert!(run_cli(["asm-conv", "--in-dir"], &mut buf).is_err());
         assert!(run_cli(["asm-conv", "--bogus", "1"], &mut buf).is_err());
         assert!(run_cli(["asm-conv", "--target", "bogus"], &mut buf).is_err());
+        assert!(run_cli(["asm-conv", "--in-file", "a.asm"], &mut buf).is_err());
+        assert!(write_lowered_file(Path::new(""), "nop\n").is_err());
 
         let _ = fs::remove_dir_all(&tmp);
         Ok(())

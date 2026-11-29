@@ -150,6 +150,7 @@ fn sha256_compress(state: &mut [u32; 8], block: &[u8; 64]) {
 /// Computes the lowercased 64-hex-character FIPS 180-4 `SHA-256` digest of `data`.
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut state: [u32; 8] = [
         0x6a09_e667,
         0xbb67_ae85,
@@ -173,8 +174,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
     let mut hex = String::with_capacity(64);
     for word in state {
-        use core::fmt::Write as _;
-        let _ = write!(hex, "{word:08x}");
+        for byte in word.to_be_bytes() {
+            hex.push(char::from(HEX[usize::from(byte >> 4)]));
+            hex.push(char::from(HEX[usize::from(byte & 0x0F)]));
+        }
     }
     hex
 }

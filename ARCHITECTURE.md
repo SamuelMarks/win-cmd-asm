@@ -126,7 +126,7 @@ This document provides a comprehensive systems-engineering specification of **`w
 
 ## 4. Canonical Assembly Dialect & 6-Backend Lowering (`asm-conv` & `ASMCONV.COM`)
 
-Assemblers across the x86 and ARM ecosystems disagree fundamentally on memory-vs-immediate operand syntax, local label scoping, structure layout assertions, and unwind-table generation. `tools/asm-conv` (`src/{parser.rs,ast.rs,lower.rs}`) parses canonical `.asm`/`.inc` files into a typed `CanonicalModule` AST and lowers them into backend-specific trees under `dist/src/`:
+Assemblers across the x86 and ARM ecosystems disagree fundamentally on memory-vs-immediate operand syntax, local label scoping, structure layout assertions, and unwind-table generation. `tools/asm-conv` (`src/{ast.rs,parser.rs,container.rs,backend.rs,lower.rs}`) parses canonical `.asm`/`.inc` files into a typed `CanonicalModule` IR (`Operand`, `MemRef`, `SegmentOverride`, `PtrSize`, `Expr`/`ExprAtom`, and `ArmPseudoOp`), separates executable/object container synthesis (`container.rs`) from per-assembler syntax dispatch (`DialectBackend` in `backend.rs`), and lowers every module into backend-specific trees under `dist/src/` with zero conditional directives in `asm/`:
 
 ### 4.1 Canonical Directives Grammar
 
@@ -153,7 +153,7 @@ Assemblers across the x86 and ARM ecosystems disagree fundamentally on memory-vs
 
 ## 5. Static Verification, Purity & Equivalence Gates (`asm-lint`)
 
-`tools/asm-lint` (`2,976` lines of Rust) enforces six compile-time and post-link verification layers:
+`tools/asm-lint` enforces seven compile-time and post-link verification layers directly over the typed `CanonicalModule` AST and compiled binaries:
 
 1. **100% Structured `@tag` Documentation Gate**:
    - Every file must declare `;; @file`, `;; @isa`, and `;; @desc`.
@@ -161,14 +161,16 @@ Assemblers across the x86 and ARM ecosystems disagree fundamentally on memory-vs
    - Every `@struc` and `@const` must carry `;; @struc`/`;; @const` and `;; @desc`.
 2. **FAT 8.3 Path & Depth Gate**:
    - Verifies that every path under `asm/dos16/`, `asm/win16/`, and `asm/inc/` has `<= 3` components and `<= 8.3` ASCII alphanumeric/`_`/`-` names.
-3. **Per-Procedure Control-Flow Graph (CFG) & Stack-Balance Analyzer**:
+3. **Per-OS Static IAT & `NE`/`PE` Subsystem Baseline Gate (`iat_gate.rs`)**:
+   - Enforces minimum-OS static import allowlists on every `@extern __imp_*` symbol (`Windows NT 3.1 + Windows 95` `KERNEL32.DLL` on `IA-32`; `Windows XP Pro x64 5.02` on `x64`; `Windows CE 3.0+` `COREDLL.DLL` on `ARMv4`; `Windows RT 8.0 6.02` on `ARMv7`; `Windows 10/11 10.0` on `ARM64`) and requires `expWinVer <= 1.04` on universal 8086 Win16 `NE` binaries (`WINCMD16.EXE`), ensuring newer APIs are resolved dynamically via `GetProcAddress`.
+4. **Per-Procedure Control-Flow Graph (CFG) & Stack-Balance Analyzer**:
    - Builds a basic-block CFG across unconditional jumps (`jmp`, `b`), conditional branches (`jcc`, `loop*`, `jcxz`, `cbz`/`cbnz`, `tbz`/`tbnz`, `b.cond`), and terminators (`ret`, `retf`, `iret`, `@epilog_ret`).
    - Runs fixed-point dataflow tracking stack pointer deltas (`push`/`pop`, `enter`/`leave`, `mov sp, bp`, `add`/`sub sp`, `stp`/`ldp [sp, #imm]!`) and rejects any procedure with conflicting merge-point stack depths, non-zero exit delta, or Win64/ARM64 `16`-byte stack misalignment at `call`/`bl` sites.
-4. **Transitive `@clobbers` & Calling-Convention Verifier**:
+5. **Transitive `@clobbers` & Calling-Convention Verifier**:
    - Tracks direct register writes, implicit instruction clobbers (`mul`/`div`/`cwd`/`cdq`/`cqo`/`lodsb`/`stosb`/`movsb`/`cpuid`/`syscall`), and transitive `call`/`bl` targets across `@include` graphs, verifying both that `@clobbers` is complete and that ABI callee-saved registers (`ebx`/`esi`/`edi`/`ebp` on `win32`; `rbx`/`rbp`/`rdi`/`rsi`/`r12`–`r15` on `win64_ms`; `r4`–`r11` on ARM32; `x18` + `x19`–`x29` on `win_arm64`) are preserved.
-5. **Post-Link Machine-Code Disassembler Purity Gate (`--purity`)**:
+6. **Post-Link Machine-Code Disassembler Purity Gate (`--purity`)**:
    - Disassembles flat `.COM`, `MZ`, `NE` code segments, and `PE32`/`PE32+` `.text` sections to reject out-of-tier opcodes (`186+` in `8086` targets; segment arithmetic in `286` Win16 PM; `686+`/SSE in `386` PE32; missing `.pdata` or `X18` writes in `x64`/`arm64`; `ARMv5+` or unaligned word accesses in `armv4`; malformed `IT` blocks in `armv7`).
-6. **Cross-Assembler Equivalence (`--equiv`) & Byte Budgets (`--budget`)**:
+7. **Cross-Assembler Equivalence (`--equiv`) & Byte Budgets (`--budget`)**:
    - Asserts exact byte-for-byte identity across `NASM`, `FASM`, and `JWasm` on all flat `.COM`, `.MSG`, `.PIF`, and Win16 `NE` binaries, and normalized `.text` code-section equivalence across `NASM`, `FASM`, `FASM-PE32`/`FASM-COFF`, `JWasm`, `FASMARM`, and `LLVM` on `MZ`/`PE32`/`PE32+` executables, while enforcing hard byte ceilings on every binary and floppy bundle.
 
 ---

@@ -4,7 +4,7 @@ win-cmd-asm
 [![License](https://img.shields.io/badge/license-Apache--2.0%20OR%20MIT%20OR%20CC0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![CI](https://github.com/SamuelMarks/win-cmd-asm/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/win-cmd-asm/actions/workflows/ci.yml)
 ![doc coverage](https://img.shields.io/badge/doc%20coverage-100.00%25-brightgreen)
-![test coverage](https://img.shields.io/badge/test%20coverage-85.01%25-green)
+![test coverage](https://img.shields.io/badge/test%20coverage-100.00%25-brightgreen)
 
 **100% CRT-free, canonical multi-ISA, multi-assembler, multi-OS assembly implementation of Windows Command Prompt (`CMD.EXE`), MS-DOS `COMMAND.COM`, a universal `.BAT` / `.CMD` / `.COM` / DOS `MZ` `.EXE` execution engine (including an embedded `vm8086` virtual 8086 CPU on 32/64-bit x86 and ARM), and the 19-binary companion command-line utility suite — backed by a strict zero-`unsafe` Rust lowering, static-analysis, 5-ISA emulation, differential fuzzing, and reproducible media-mastering workspace.**
 
@@ -123,8 +123,8 @@ The Cargo workspace (`Cargo.toml`, Rust Edition 2024) contains **six** zero-`uns
 | Crate | Path | Purpose & Key CLI Usage |
 | :--- | :--- | :--- |
 | **`wincmd-diag`** | `tools/wincmd-diag/` | Unified `ErrCode` (`1..=511`, synchronized with `asm/inc/err_code.inc`), `CpuIsa`, `TargetAssembler`, `SourceSpan`, and the single workspace-wide `derive_more` `ToolError` enum. |
-| **`asm-conv`** | `tools/asm-conv/` | Canonical assembly parser and lossless 6-assembler lowering engine (`nasm`, `fasm`, `fasm-pe32`, `fasm-coff`, `jwasm`, `fasmarm`, `llvm-mc`, `armasm`).<br>`cargo run --release -p asm-conv -- --in-dir asm --out-dir dist/src` |
-| **`asm-lint`** | `tools/asm-lint/` | 100% `@tag` documentation gate, FAT 8.3 path gate, CFG stack-balance & `@clobbers`/ABI verifier, ISA/selector/`X18`/SEH purity disassembler, cross-assembler binary equivalence checker, and byte-budget gate.<br>`cargo run --release -p asm-lint -- --dir asm` |
+| **`asm-conv`** | `tools/asm-conv/` | Typed canonical assembly IR (`Operand`, `MemRef`, `Expr`, `ArmPseudoOp`), container synthesizer (`container.rs`), and modular `DialectBackend` lowering engine (`nasm`, `fasm`, `fasm-pe32`, `fasm-coff`, `jwasm`, `fasmarm`, `llvm-mc`, `armasm`).<br>`cargo run --release -p asm-conv -- --in-dir asm --out-dir dist/src` |
+| **`asm-lint`** | `tools/asm-lint/` | 100% `@tag` documentation gate, FAT 8.3 path gate, per-OS static IAT & `NE` `expWinVer` gate, CFG stack-balance & `@clobbers`/ABI verifier, ISA/selector/`X18`/SEH purity disassembler, cross-assembler binary equivalence checker, and byte-budget gate.<br>`cargo run --release -p asm-lint -- --dir asm` |
 | **`emu-cov`** | `tools/emu-cov/` | Deterministic 5-ISA user-mode & Real/Protected-Mode emulator (`DosVm` across DOS `1.25`/`2.00`/`4.00`/`7.10`, `Win16State` `NE`, `X86PeVm` `IA-32`/`x64` with `CreateThread`, `Arm32Vm` `ARMv4`/`ARMv7`, `Arm64Vm` `AArch64`) + `lcov.info` branch-edge reporter.<br>`cargo run --release -p emu-cov -- --com build/nasm/dos16/WINCMD.COM --era 4.00 --args "/C VER" --lcov lcov.info`<br>`cargo run --release -p emu-cov -- --pe build/nasm/x86_64/WINCMD64.EXE --args "/C VER"` |
 | **`diff-fuzz`** | `tools/diff-fuzz/` | Deterministic `SplitMix64` batch/`.com` generator & differential fuzzer across NASM/FASM/JWasm DOS binaries, all 7 cross-ISA primary targets (`--cross-isa`), and live reference `cmd.exe` (`--ref-cmd`).<br>`cargo run --release -p diff-fuzz -- --cross-isa --seed 0x20261123 --cases 10000 --ref-cmd 25 --build-dir build` |
 | **`media-pkg`** | `tools/media-pkg/` | Deterministic release media masterer producing `160K`/`360K`/`720K`/`1.44M` FAT12 `.IMG` floppies, universal ISO-9660 `.ISO`, per-ISA `.ZIP` archives, zero-Rust standalone source `.tar.gz` tarballs (`nasm`/`fasm`/`jwasm`), and `SHA256SUMS.txt`.<br>`cargo run --release -p media-pkg -- --root . --build-dir build --dist-src dist/src --out-dir dist/release` |
@@ -145,6 +145,9 @@ make verify        # Enforce cross-assembler equivalence, ISA purity, and footpr
 make test          # Run Rust unit/integration suites + 5-ISA emu-cov smoke runs
 make fuzz          # Run 2,500 DOS cross-assembler + 10,000 7-ISA + 25 live cmd.exe differential fuzz cases
 make package       # Master 13 reproducible .img, .iso, .zip, and zero-Rust .tar.gz release artifacts
+make bento-dos     # Run NASM/FASM/JWasm live inside ../bento QEMU MS-DOS 1.25, 2.00 & 4.00
+make bento-win     # Run Host Wine + ../bento Vagrant Windows (e.g. bento/windows-11) live guest checks
+make bento-test    # Run both bento-dos and bento-win live guest verification matrices
 make coverage      # Report Rust workspace coverage via cargo-llvm-cov
 make hooks         # Install strict POSIX/Windows pre-commit quality & EOL hooks
 ```

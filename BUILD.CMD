@@ -9,7 +9,14 @@ IF /I "%~1"=="hooks" (
     GOTO :DONE
 )
 IF /I "%~1"=="ci" (
-    CALL ci\replicate_ci.cmd || EXIT /B 1
+    CALL ci/replicate_ci.cmd || EXIT /B 1
+    GOTO :DONE
+)
+IF /I "%~1"=="bento-dos" GOTO :BENTO_DOS
+IF /I "%~1"=="bento-win" GOTO :BENTO_WIN
+IF /I "%~1"=="bento-test" (
+    CALL "%~f0" bento-dos || EXIT /B 1
+    CALL "%~f0" bento-win || EXIT /B 1
     GOTO :DONE
 )
 IF /I "%~1"=="lint" (
@@ -222,7 +229,7 @@ IF /I "%~1"=="fuzz" (
     GOTO :DONE
 )
 IF /I "%~1"=="coverage" (
-    cargo llvm-cov --workspace --summary-only || EXIT /B 1
+    cargo llvm-cov --workspace --summary-only --fail-under-lines 100 --fail-under-functions 100 -- --skip wine_or_native --skip self_host --skip live_win || EXIT /B 1
     GOTO :DONE
 )
 GOTO :DONE
@@ -235,6 +242,26 @@ IF NOT ERRORLEVEL 1 (
     IF EXIST "build/nasm/x86_64/WINCMD64.EXE" cargo run --release --quiet -p asm-lint -- --purity x64 build/nasm/x86_64/WINCMD64.EXE || EXIT /B 1
     IF EXIST "build/llvm/arm64/WINCMD_ARM64.EXE" cargo run --release --quiet -p asm-lint -- --purity arm64 build/llvm/arm64/WINCMD_ARM64.EXE || EXIT /B 1
 )
+GOTO :DONE
+
+:BENTO_DOS
+IF "%BENTO_DIR%"=="" SET "BENTO_DIR=../bento"
+IF "%BUILD_DIR%"=="" SET "BUILD_DIR=build"
+FOR %%T IN (nasm fasm jwasm) DO (
+    IF EXIST "%BUILD_DIR%/%%T/dos16/WINCMD.COM" (
+        FOR %%O IN (msdos-4.0 msdos-2.0 msdos-1.25) DO (
+            SET "WINCMD_DOS_OS=%%O"
+            SET "TOOLCHAIN=%%T"
+            ruby ci/dos_qemu_ci.rb || EXIT /B 1
+        )
+    )
+)
+GOTO :DONE
+
+:BENTO_WIN
+IF "%BENTO_DIR%"=="" SET "BENTO_DIR=../bento"
+IF "%BUILD_DIR%"=="" SET "BUILD_DIR=build"
+ruby ci/win_bento_ci.rb || EXIT /B 1
 GOTO :DONE
 
 :CLEAN

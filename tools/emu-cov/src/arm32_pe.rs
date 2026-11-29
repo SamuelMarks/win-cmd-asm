@@ -76,7 +76,6 @@ impl SparseGuestMem {
             .any(|&(lo, hi)| addr >= lo && addr < hi)
     }
 
-    #[inline]
     fn resolve_read_page(
         &self,
         vpn: u64,
@@ -109,7 +108,6 @@ impl SparseGuestMem {
         }
     }
 
-    #[inline]
     fn resolve_write_page(
         &mut self,
         vpn: u64,
@@ -143,14 +141,12 @@ impl SparseGuestMem {
 }
 
 impl GuestMem for SparseGuestMem {
-    #[inline]
     fn read_u8(&self, addr: u64) -> Result<u8, ToolError> {
         let vpn = addr >> PAGE_SHIFT;
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0) & PAGE_MASK;
         Ok(self.resolve_read_page(vpn, addr)?.map_or(0, |pg| pg[off]))
     }
 
-    #[inline]
     fn write_u8(&mut self, addr: u64, val: u8) -> Result<(), ToolError> {
         let vpn = addr >> PAGE_SHIFT;
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0) & PAGE_MASK;
@@ -159,7 +155,6 @@ impl GuestMem for SparseGuestMem {
         Ok(())
     }
 
-    #[inline]
     fn read_u16_le(&self, addr: u64) -> Result<u16, ToolError> {
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0);
         if off <= PAGE_SIZE - 2 {
@@ -172,7 +167,6 @@ impl GuestMem for SparseGuestMem {
         Ok(u16::from_le_bytes([b0, b1]))
     }
 
-    #[inline]
     fn write_u16_le(&mut self, addr: u64, val: u16) -> Result<(), ToolError> {
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0);
         let [b0, b1] = val.to_le_bytes();
@@ -186,7 +180,6 @@ impl GuestMem for SparseGuestMem {
         self.write_u8(addr.wrapping_add(1), b1)
     }
 
-    #[inline]
     fn read_u32_le(&self, addr: u64) -> Result<u32, ToolError> {
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0);
         if off <= PAGE_SIZE - 4 {
@@ -201,7 +194,6 @@ impl GuestMem for SparseGuestMem {
         Ok(lo | (hi << 16))
     }
 
-    #[inline]
     fn write_u32_le(&mut self, addr: u64, val: u32) -> Result<(), ToolError> {
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0);
         if off <= PAGE_SIZE - 4 {
@@ -214,7 +206,6 @@ impl GuestMem for SparseGuestMem {
         self.write_u16_le(addr.wrapping_add(2), u16::from_le_bytes([b2, b3]))
     }
 
-    #[inline]
     fn read_u64_le(&self, addr: u64) -> Result<u64, ToolError> {
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0);
         if off <= PAGE_SIZE - 8 {
@@ -238,7 +229,6 @@ impl GuestMem for SparseGuestMem {
         Ok(lo | (hi << 32))
     }
 
-    #[inline]
     fn write_u64_le(&mut self, addr: u64, val: u64) -> Result<(), ToolError> {
         let off = usize::try_from(addr & 0xFFF).unwrap_or(0);
         if off <= PAGE_SIZE - 8 {
@@ -1280,12 +1270,10 @@ impl Arm32Vm {
     // =========================================================================
 
     const fn advance_it(&mut self) {
-        if (self.it_state & 0x0F) != 0 {
-            if self.it_state.trailing_zeros() >= 3 {
-                self.it_state = 0;
-            } else {
-                self.it_state = (self.it_state & 0xE0) | ((self.it_state << 1) & 0x1F);
-            }
+        if self.it_state.trailing_zeros() >= 3 {
+            self.it_state = 0;
+        } else {
+            self.it_state = (self.it_state & 0xE0) | ((self.it_state << 1) & 0x1F);
         }
     }
 
@@ -1781,21 +1769,13 @@ impl Arm32Vm {
                 }
                 Ok(())
             }
-            // 111: Unconditional 11-bit B (`11100`)
+            // 111: Unconditional 11-bit B (`11100`, since `>= 0xE800` is routed to `exec_thumb32`)
             _ => {
-                if (hw >> 11).trailing_zeros() >= 2 {
-                    let imm11 = u32::from(hw & 0x7FF);
-                    let simm = (((imm11 << 21) as i32) >> 20) as u32;
-                    self.it_state = 0;
-                    self.regs[15] = pc.wrapping_add(4).wrapping_add(simm);
-                    Ok(())
-                } else {
-                    Err(emu_err(
-                        u64::from(pc),
-                        ErrCode::InvalidFunction,
-                        format!("unhandled Thumb16 0x{hw:04X} at 0x{pc:08X}"),
-                    ))
-                }
+                let imm11 = u32::from(hw & 0x7FF);
+                let simm = (((imm11 << 21) as i32) >> 20) as u32;
+                self.it_state = 0;
+                self.regs[15] = pc.wrapping_add(4).wrapping_add(simm);
+                Ok(())
             }
         }
     }

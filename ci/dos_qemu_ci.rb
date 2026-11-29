@@ -234,7 +234,19 @@ module WinCmdDosQemuCI
         ["#{cmd_prefix}WHOAMI.COM /USER", "S-1-5-21"]
       ]
       checks << ["#{cmd_prefix}WINCMDMZ.EXE", "WINCMDMZ"] if File.file?(wincmdmz_exe)
-      checks << ["#{cmd_prefix}ASMCONV.COM /?", "ASMCONV"] unless os_target == "msdos-1.25"
+      unless os_target == "msdos-1.25"
+        mini_asm = File.join(work_dir, "mini_#{port}.asm")
+        File.write(mini_asm, "@cpu 8086#{13.chr}#{10.chr}@format com#{13.chr}#{10.chr}ret#{13.chr}#{10.chr}")
+        comm.fast_upload_file!(mini_asm, "#{upload_prefix}MINI.ASM")
+        FileUtils.rm_f(mini_asm)
+        checks << ["#{cmd_prefix}ASMCONV.COM /?", "ASMCONV"]
+        checks << ["#{cmd_prefix}ASMCONV.COM /N #{upload_prefix}MINI.ASM #{upload_prefix}MINI_N.ASM", nil]
+        checks << ["#{cmd_prefix}WINCMD.COM /C TYPE #{upload_prefix}MINI_N.ASM", "BITS 16"]
+        checks << ["#{cmd_prefix}ASMCONV.COM /F #{upload_prefix}MINI.ASM #{upload_prefix}MINI_F.ASM", nil]
+        checks << ["#{cmd_prefix}WINCMD.COM /C TYPE #{upload_prefix}MINI_F.ASM", "USE16"]
+        checks << ["#{cmd_prefix}ASMCONV.COM /J #{upload_prefix}MINI.ASM #{upload_prefix}MINI_J.ASM", nil]
+        checks << ["#{cmd_prefix}WINCMD.COM /C TYPE #{upload_prefix}MINI_J.ASM", "CASEMAP"]
+      end
       if attach_floppy
         checks << ["A:#{BS}WINCMD.COM /C VER", "WINCMD"]
         checks << ["A:#{BS}HOSTNAME.COM", "DOSPC"]

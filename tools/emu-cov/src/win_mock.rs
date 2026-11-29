@@ -12,28 +12,19 @@ pub const BS: char = 92 as char;
 /// ASCII double-quote character (`0x22`).
 pub const DQ: char = 34 as char;
 
-const BS_BYTES: [u8; 1] = [92];
-const UNC_BYTES: [u8; 2] = [92, 92];
-
 /// Returns a single-character backslash `&'static str`.
 #[must_use]
 pub const fn bs_str() -> &'static str {
-    match core::str::from_utf8(&BS_BYTES) {
-        Ok(s) => s,
-        Err(_) => "",
-    }
+    r"\"
 }
 
 /// Returns a two-character UNC prefix `&'static str`.
 #[must_use]
 pub const fn unc_str() -> &'static str {
-    match core::str::from_utf8(&UNC_BYTES) {
-        Ok(s) => s,
-        Err(_) => "",
-    }
+    r"\\"
 }
 
-/// Abstract guest virtual memory interface shared by 32-bit and 64-bit ARM VMs.
+/// Abstract guest virtual memory interface shared by x86/x64 and 32/64-bit ARM VMs.
 pub trait GuestMem {
     /// Reads one byte at `addr`.
     ///
@@ -61,71 +52,42 @@ pub trait GuestMem {
     /// # Errors
     ///
     /// Returns [`ToolError::Emulator`] if `addr..addr+2` is unmapped.
-    fn read_u16_le(&self, addr: u64) -> Result<u16, ToolError> {
-        let b0 = self.read_u8(addr)?;
-        let b1 = self.read_u8(addr.wrapping_add(1))?;
-        Ok(u16::from_le_bytes([b0, b1]))
-    }
+    fn read_u16_le(&self, addr: u64) -> Result<u16, ToolError>;
 
     /// Writes a little-endian 16-bit integer at `addr`.
     ///
     /// # Errors
     ///
     /// Returns [`ToolError::Emulator`] if `addr..addr+2` is unmapped.
-    fn write_u16_le(&mut self, addr: u64, val: u16) -> Result<(), ToolError> {
-        let [b0, b1] = val.to_le_bytes();
-        self.write_u8(addr, b0)?;
-        self.write_u8(addr.wrapping_add(1), b1)
-    }
+    fn write_u16_le(&mut self, addr: u64, val: u16) -> Result<(), ToolError>;
 
     /// Reads a little-endian 32-bit integer at `addr`.
     ///
     /// # Errors
     ///
     /// Returns [`ToolError::Emulator`] if `addr..addr+4` is unmapped.
-    fn read_u32_le(&self, addr: u64) -> Result<u32, ToolError> {
-        let b0 = self.read_u8(addr)?;
-        let b1 = self.read_u8(addr.wrapping_add(1))?;
-        let b2 = self.read_u8(addr.wrapping_add(2))?;
-        let b3 = self.read_u8(addr.wrapping_add(3))?;
-        Ok(u32::from_le_bytes([b0, b1, b2, b3]))
-    }
+    fn read_u32_le(&self, addr: u64) -> Result<u32, ToolError>;
 
     /// Writes a little-endian 32-bit integer at `addr`.
     ///
     /// # Errors
     ///
     /// Returns [`ToolError::Emulator`] if `addr..addr+4` is unmapped.
-    fn write_u32_le(&mut self, addr: u64, val: u32) -> Result<(), ToolError> {
-        let [b0, b1, b2, b3] = val.to_le_bytes();
-        self.write_u8(addr, b0)?;
-        self.write_u8(addr.wrapping_add(1), b1)?;
-        self.write_u8(addr.wrapping_add(2), b2)?;
-        self.write_u8(addr.wrapping_add(3), b3)
-    }
+    fn write_u32_le(&mut self, addr: u64, val: u32) -> Result<(), ToolError>;
 
     /// Reads a little-endian 64-bit integer at `addr`.
     ///
     /// # Errors
     ///
     /// Returns [`ToolError::Emulator`] if `addr..addr+8` is unmapped.
-    fn read_u64_le(&self, addr: u64) -> Result<u64, ToolError> {
-        let lo = u64::from(self.read_u32_le(addr)?);
-        let hi = u64::from(self.read_u32_le(addr.wrapping_add(4))?);
-        Ok(lo | (hi << 32))
-    }
+    fn read_u64_le(&self, addr: u64) -> Result<u64, ToolError>;
 
     /// Writes a little-endian 64-bit integer at `addr`.
     ///
     /// # Errors
     ///
     /// Returns [`ToolError::Emulator`] if `addr..addr+8` is unmapped.
-    fn write_u64_le(&mut self, addr: u64, val: u64) -> Result<(), ToolError> {
-        let lo = u32::try_from(val & 0xFFFF_FFFF).unwrap_or(0);
-        let hi = u32::try_from(val >> 32).unwrap_or(0);
-        self.write_u32_le(addr, lo)?;
-        self.write_u32_le(addr.wrapping_add(4), hi)
-    }
+    fn write_u64_le(&mut self, addr: u64, val: u64) -> Result<(), ToolError>;
 
     /// Reads a pointer-sized word (`4` bytes on 32-bit, `8` bytes on 64-bit).
     ///
@@ -235,13 +197,7 @@ pub trait GuestMem {
     /// # Errors
     ///
     /// Returns [`ToolError::Emulator`] if memory access fails.
-    fn write_slice(&mut self, addr: u64, data: &[u8]) -> Result<(), ToolError> {
-        for (i, &b) in data.iter().enumerate() {
-            let off = u64::try_from(i).unwrap_or(0);
-            self.write_u8(addr.wrapping_add(off), b)?;
-        }
-        Ok(())
-    }
+    fn write_slice(&mut self, addr: u64, data: &[u8]) -> Result<(), ToolError>;
 }
 
 /// Entry metadata and payload inside [`SharedWinEnv`].
@@ -379,28 +335,23 @@ impl SharedWinEnv {
         }
         let disp = if parts.is_empty() {
             prefix
-        } else if prefix.ends_with(BS) {
-            format!("{prefix}{}", parts.join(bs_str()))
         } else {
-            format!("{prefix}{BS}{}", parts.join(bs_str()))
+            format!("{prefix}{}", parts.join(bs_str()))
         };
 
-        let key = if let Some((parent, leaf)) = disp.rsplit_once(BS) {
-            let p_norm = if parent.is_empty() {
-                bs_str().to_owned()
-            } else if parent.len() == 2 && parent.as_bytes()[1] == b':' {
-                format!("{}{BS}", parent.to_ascii_uppercase())
+        let (parent, leaf) = disp.rsplit_once(BS).unwrap_or(("", &disp));
+        let p_norm = if parent.is_empty() {
+            bs_str().to_owned()
+        } else if parent.len() == 2 && parent.as_bytes()[1] == b':' {
+            format!("{}{BS}", parent.to_ascii_uppercase())
+        } else {
+            parent.to_ascii_uppercase()
+        };
+        let key = if self.case_sensitive_dirs.contains(&p_norm) {
+            if p_norm.ends_with(BS) {
+                format!("{p_norm}{leaf}")
             } else {
-                parent.to_ascii_uppercase()
-            };
-            if self.case_sensitive_dirs.contains(&p_norm) {
-                if p_norm.ends_with(BS) {
-                    format!("{p_norm}{leaf}")
-                } else {
-                    format!("{p_norm}{BS}{leaf}")
-                }
-            } else {
-                disp.to_ascii_uppercase()
+                format!("{p_norm}{BS}{leaf}")
             }
         } else {
             disp.to_ascii_uppercase()
@@ -566,6 +517,8 @@ pub type ChildRunnerFn = Box<
 pub struct WinProcState {
     /// Whether this process runs under Windows CE (`COREDLL.DLL` rootless paths, no `argv[0]`).
     pub is_wince: bool,
+    /// Whether this process simulates Windows 95 / 98 / Me (`GetVersion` bit 31 = `1`, ANSI `*A` HAL).
+    pub is_win9x: bool,
     /// Whether this process uses 64-bit Win64 structures (`PE32+` `ARM64`).
     pub is_64bit: bool,
     /// Simulated OS major/minor/build version (`4.20.1088` CE, `6.3.9600` `WinRT`, `10.0.22631` Win11).
@@ -602,6 +555,8 @@ pub struct WinProcState {
     pub cmdline_a_addr: u64,
     /// Guest address of UTF-16LE environment block (`GetEnvironmentStringsW`).
     pub env_w_addr: u64,
+    /// Guest address of ANSI environment block (`GetEnvironmentStrings` / `GetEnvironmentStringsA`).
+    pub env_a_addr: u64,
     /// Process-local environment variable overrides from `SetEnvironmentVariableW`.
     pub env_overrides: BTreeMap<String, Option<String>>,
     /// Active console output codepage (`GetConsoleOutputCP`).
@@ -652,6 +607,7 @@ impl WinProcState {
         };
         Self {
             is_wince,
+            is_win9x: false,
             is_64bit,
             os_version,
             shared,
@@ -670,6 +626,7 @@ impl WinProcState {
             cmdline_w_addr: 0,
             cmdline_a_addr: 0,
             env_w_addr: 0,
+            env_a_addr: 0,
             env_overrides: BTreeMap::new(),
             console_cp: 65001,
             console_mode: 0x0003,
@@ -704,16 +661,16 @@ impl WinProcState {
         clippy::cast_possible_truncation,
         clippy::cast_possible_wrap
     )]
-    pub fn dispatch_api<M: GuestMem>(
+    pub fn dispatch_api(
         &mut self,
-        mem: &mut M,
+        mem: &mut dyn GuestMem,
         api: &str,
         reg_args: &[u64],
         stack_args_base: u64,
         thunk_resolver: &mut dyn FnMut(&str) -> u64,
     ) -> Result<u64, ToolError> {
         let is_64 = self.is_64bit;
-        let arg = |idx: usize, m: &M| -> Result<u64, ToolError> {
+        let arg = |idx: usize, m: &dyn GuestMem| -> Result<u64, ToolError> {
             if idx < reg_args.len() {
                 Ok(reg_args[idx])
             } else {
@@ -735,6 +692,7 @@ impl WinProcState {
             | "LocalFree"
             | "SwitchToThread"
             | "FreeEnvironmentStringsW"
+            | "FreeEnvironmentStringsA"
             | "SetUnhandledExceptionFilter"
             | "SetConsoleCtrlHandler"
             | "SetConsoleCursorPosition"
@@ -765,14 +723,21 @@ impl WinProcState {
             }
             "GetTickCount" => Ok(0x1234_5678),
             "GetVersion" => {
-                let v = (self.os_version.0 & 0xFF)
-                    | ((self.os_version.1 & 0xFF) << 8)
-                    | ((self.os_version.2 & 0x7FFF) << 16);
+                let v = if self.is_win9x {
+                    0xC000_0000
+                        | ((self.os_version.1 & 0xFF) << 8)
+                        | (self.os_version.0 & 0xFF)
+                } else {
+                    (self.os_version.0 & 0xFF)
+                        | ((self.os_version.1 & 0xFF) << 8)
+                        | ((self.os_version.2 & 0x7FFF) << 16)
+                };
                 Ok(u64::from(v))
             }
             "GetCommandLineW" => Ok(self.cmdline_w_addr),
             "GetCommandLineA" => Ok(self.cmdline_a_addr),
             "GetEnvironmentStringsW" => Ok(self.env_w_addr),
+            "GetEnvironmentStrings" | "GetEnvironmentStringsA" => Ok(self.env_a_addr),
             "GetACP" | "GetOEMCP" | "GetConsoleCP" | "GetConsoleOutputCP" => {
                 Ok(u64::from(self.console_cp))
             }
@@ -956,7 +921,7 @@ impl WinProcState {
                     .to_ascii_uppercase();
                 if name.is_empty() || name.contains("KERNEL32") {
                     Ok(0x7700_0000)
-                } else if name.contains("NTDLL") {
+                } else if name.contains("NTDLL") && !self.is_win9x {
                     Ok(0x7710_0000)
                 } else if name.contains("ADVAPI32") {
                     Ok(0x7720_0000)
@@ -1472,7 +1437,11 @@ impl WinProcState {
             }
             "GetProcAddress" => {
                 let fn_name = mem.read_cstr(arg(1, mem)?)?;
-                Ok(thunk_resolver(&fn_name))
+                if self.is_api_available_for_era(&fn_name) {
+                    Ok(thunk_resolver(&fn_name))
+                } else {
+                    Ok(0)
+                }
             }
             "GetCurrentProcess" => Ok(if is_64 { u64::MAX } else { 0xFFFF_FFFF }),
             "GetCurrentProcessId" => Ok(4242),
@@ -2019,12 +1988,431 @@ impl WinProcState {
                 }
                 Ok(0)
             }
-            other => Err(emu_err(
+            other => self.dispatch_ansi_api(mem, other, &arg),
+        }
+    }
+
+    /// Returns `true` if `api` is exported dynamically on the simulated OS era (`os_version` / `is_win9x`).
+    #[must_use]
+    pub fn is_api_available_for_era(&self, api: &str) -> bool {
+        let (maj, min, bld) = self.os_version;
+        if self.is_win9x {
+            if matches!(
+                api,
+                "RtlGetVersion"
+                    | "GetEnvironmentStringsW"
+                    | "FreeEnvironmentStringsW"
+                    | "GetDiskFreeSpaceExW"
+                    | "CopyFileExW"
+                    | "CreateHardLinkW"
+                    | "CreateSymbolicLinkW"
+                    | "GetComputerNameExW"
+                    | "RegDeleteTreeW"
+            ) {
+                return false;
+            }
+            if maj == 4 && min == 0 && bld <= 950 && api == "GetDiskFreeSpaceExA" {
+                return false;
+            }
+            return true;
+        }
+        if maj == 3 {
+            if matches!(
+                api,
+                "GetDiskFreeSpaceExW"
+                    | "GetDiskFreeSpaceExA"
+                    | "CopyFileExW"
+                    | "CreateHardLinkW"
+                    | "CreateSymbolicLinkW"
+                    | "GetComputerNameExW"
+                    | "GlobalMemoryStatusEx"
+                    | "RtlGetVersion"
+                    | "RegDeleteTreeW"
+            ) {
+                return false;
+            }
+            if min <= 10 && matches!(api, "GetEnvironmentStringsW" | "FreeEnvironmentStringsW") {
+                return false;
+            }
+            return true;
+        }
+        if maj == 4 {
+            return !matches!(
+                api,
+                "CreateHardLinkW"
+                    | "CreateSymbolicLinkW"
+                    | "GetComputerNameExW"
+                    | "GlobalMemoryStatusEx"
+                    | "RtlGetVersion"
+                    | "RegDeleteTreeW"
+            );
+        }
+        if maj == 5 {
+            return !matches!(api, "CreateSymbolicLinkW" | "RegDeleteTreeW");
+        }
+        true
+    }
+
+    fn dispatch_ansi_api(
+        &mut self,
+        mem: &mut dyn GuestMem,
+        api: &str,
+        arg: &dyn Fn(usize, &dyn GuestMem) -> Result<u64, ToolError>,
+    ) -> Result<u64, ToolError> {
+        match api {
+            "WriteConsoleA" => {
+                let h = arg(0, mem)?;
+                let buf = arg(1, mem)?;
+                let n = usize::try_from(arg(2, mem)?).unwrap_or(0);
+                let written_ptr = arg(3, mem)?;
+                let data = mem.read_slice(buf, n)?;
+                self.write_handle_bytes(h, &data);
+                if written_ptr != 0 {
+                    mem.write_u32_le(written_ptr, u32::try_from(n).unwrap_or(0))?;
+                }
+                Ok(1)
+            }
+            "ReadConsoleA" => {
+                let h = arg(0, mem)?;
+                let buf = arg(1, mem)?;
+                let max_ch = usize::try_from(arg(2, mem)?).unwrap_or(0);
+                let read_ptr = arg(3, mem)?;
+                let chunk = self.read_handle_bytes(h, max_ch);
+                mem.write_slice(buf, &chunk)?;
+                if read_ptr != 0 {
+                    mem.write_u32_le(read_ptr, u32::try_from(chunk.len()).unwrap_or(0))?;
+                }
+                Ok(1)
+            }
+            "FillConsoleOutputCharacterA" => {
+                let cnt = u32::try_from(arg(2, mem)? & 0xFFFF_FFFF).unwrap_or(0);
+                let written_ptr = arg(4, mem)?;
+                if written_ptr != 0 {
+                    mem.write_u32_le(written_ptr, cnt)?;
+                }
+                Ok(1)
+            }
+            "SetConsoleTitleA" => {
+                self.console_title = mem.read_cstr(arg(0, mem)?)?;
+                Ok(1)
+            }
+            "IsDBCSLeadByte" | "IsDBCSLeadByteEx" => Ok(0),
+            _ => self.dispatch_ansi_env_disk(mem, api, arg),
+        }
+    }
+
+    fn dispatch_ansi_env_disk(
+        &mut self,
+        mem: &mut dyn GuestMem,
+        api: &str,
+        arg: &dyn Fn(usize, &dyn GuestMem) -> Result<u64, ToolError>,
+    ) -> Result<u64, ToolError> {
+        match api {
+            "GetModuleFileNameA" => {
+                let dst = arg(1, mem)?;
+                let cap = usize::try_from(arg(2, mem)?).unwrap_or(0);
+                let b = self.self_exe.as_bytes();
+                let n = b.len().min(cap.saturating_sub(1));
+                let n64 = u64::try_from(n).unwrap_or(0);
+                if dst != 0 && cap > 0 {
+                    mem.write_slice(dst, &b[..n])?;
+                    mem.write_u8(dst.wrapping_add(n64), 0)?;
+                }
+                Ok(n64)
+            }
+            "GetDiskFreeSpaceA" => {
+                for (slot, val) in [(1, 8_u32), (2, 512), (3, 262_144), (4, 524_288)] {
+                    let p = arg(slot, mem)?;
+                    if p != 0 {
+                        mem.write_u32_le(p, val)?;
+                    }
+                }
+                Ok(1)
+            }
+            "GetDiskFreeSpaceExA" => {
+                for (slot, val) in [
+                    (1, 4_294_967_296_u64),
+                    (2, 8_589_934_592),
+                    (3, 4_294_967_296),
+                ] {
+                    let p = arg(slot, mem)?;
+                    if p != 0 {
+                        mem.write_u64_le(p, val)?;
+                    }
+                }
+                Ok(1)
+            }
+            "GetVolumeInformationA" => {
+                let vol_ptr = arg(1, mem)?;
+                let vol_cap = usize::try_from(arg(2, mem)?).unwrap_or(0);
+                let ser_ptr = arg(3, mem)?;
+                let fs_ptr = arg(6, mem)?;
+                let fs_cap = usize::try_from(arg(7, mem)?).unwrap_or(0);
+                if vol_ptr != 0 && vol_cap > 6 {
+                    mem.write_slice(vol_ptr, &[b'W', b'I', b'N', b'9', b'X', 0])?;
+                }
+                if ser_ptr != 0 {
+                    mem.write_u32_le(ser_ptr, 0x9598_0001)?;
+                }
+                if fs_ptr != 0 && fs_cap > 5 {
+                    mem.write_slice(fs_ptr, &[b'F', b'A', b'T', b'3', b'2', 0])?;
+                }
+                Ok(1)
+            }
+            "SetEnvironmentVariableA" => {
+                let name = mem.read_cstr(arg(0, mem)?)?;
+                let val_ptr = arg(1, mem)?;
+                let val = if val_ptr == 0 {
+                    None
+                } else {
+                    Some(mem.read_cstr(val_ptr)?)
+                };
+                self.env_overrides.insert(name.to_ascii_uppercase(), val);
+                Ok(1)
+            }
+            "GetEnvironmentVariableA" => {
+                let name = mem.read_cstr(arg(0, mem)?)?;
+                let dst = arg(1, mem)?;
+                let cap = usize::try_from(arg(2, mem)?).unwrap_or(0);
+                if let Some(val) = self.lookup_guest_env(mem, &name)? {
+                    let b = val.as_bytes();
+                    let len64 = u64::try_from(b.len()).unwrap_or(0);
+                    if dst != 0 && cap > b.len() {
+                        mem.write_slice(dst, b)?;
+                        mem.write_u8(dst.wrapping_add(len64), 0)?;
+                        Ok(len64)
+                    } else {
+                        Ok(len64 + 1)
+                    }
+                } else {
+                    self.last_error = 203;
+                    Ok(0)
+                }
+            }
+            _ => self.dispatch_ansi_vfs(mem, api, arg),
+        }
+    }
+
+    fn dispatch_ansi_vfs(
+        &mut self,
+        mem: &mut dyn GuestMem,
+        api: &str,
+        arg: &dyn Fn(usize, &dyn GuestMem) -> Result<u64, ToolError>,
+    ) -> Result<u64, ToolError> {
+        match api {
+            "CreateFileA" => {
+                let raw_path = mem.read_cstr(arg(0, mem)?)?;
+                let access = u32::try_from(arg(1, mem)? & 0xFFFF_FFFF).unwrap_or(0);
+                let disp_mode = u32::try_from(arg(4, mem)? & 0xFFFF_FFFF).unwrap_or(3);
+                let flags = u32::try_from(arg(5, mem)? & 0xFFFF_FFFF).unwrap_or(0);
+                Ok(self.open_or_create_file(&raw_path, access, disp_mode, flags))
+            }
+            "GetFileAttributesA" => {
+                let p = mem.read_cstr(arg(0, mem)?)?;
+                let (_, key) = self
+                    .shared
+                    .borrow()
+                    .normalize_key(&p, self.is_wince, &self.cwd);
+                self.shared.borrow().nodes.get(&key).map_or_else(
+                    || {
+                        self.last_error = 2;
+                        Ok(0xFFFF_FFFF)
+                    },
+                    |node| Ok(u64::from(node.attrs)),
+                )
+            }
+            "SetFileAttributesA" => {
+                let p = mem.read_cstr(arg(0, mem)?)?;
+                let attrs = u32::try_from(arg(1, mem)? & 0xFFFF_FFFF).unwrap_or(0x20);
+                let (_, key) = self
+                    .shared
+                    .borrow()
+                    .normalize_key(&p, self.is_wince, &self.cwd);
+                if let Some(node) = self.shared.borrow_mut().nodes.get_mut(&key) {
+                    node.attrs = (node.attrs & 0x0410) | (attrs & !0x0410);
+                    Ok(1)
+                } else {
+                    self.last_error = 2;
+                    Ok(0)
+                }
+            }
+            "DeleteFileA" => {
+                let p = mem.read_cstr(arg(0, mem)?)?;
+                let (_, key) = self
+                    .shared
+                    .borrow()
+                    .normalize_key(&p, self.is_wince, &self.cwd);
+                if self.shared.borrow_mut().nodes.remove(&key).is_some() {
+                    Ok(1)
+                } else {
+                    self.last_error = 2;
+                    Ok(0)
+                }
+            }
+            "CreateDirectoryA" => {
+                let p = mem.read_cstr(arg(0, mem)?)?;
+                self.shared.borrow_mut().mkdir(&p);
+                Ok(1)
+            }
+            "RemoveDirectoryA" => {
+                let p = mem.read_cstr(arg(0, mem)?)?;
+                let (_, key) = self
+                    .shared
+                    .borrow()
+                    .normalize_key(&p, self.is_wince, &self.cwd);
+                let _ = self.shared.borrow_mut().nodes.remove(&key);
+                Ok(1)
+            }
+            "CopyFileA" => {
+                let src = mem.read_cstr(arg(0, mem)?)?;
+                let dst = mem.read_cstr(arg(1, mem)?)?;
+                let bytes_opt = self.shared.borrow().read_file(&src);
+                if let Some(bytes) = bytes_opt {
+                    self.shared.borrow_mut().write_file(&dst, &bytes);
+                    Ok(1)
+                } else {
+                    self.last_error = 2;
+                    Ok(0)
+                }
+            }
+            "MoveFileA" => {
+                let src = mem.read_cstr(arg(0, mem)?)?;
+                let dst = mem.read_cstr(arg(1, mem)?)?;
+                let bytes_opt = self.shared.borrow().read_file(&src);
+                if let Some(bytes) = bytes_opt {
+                    let (_, sk) =
+                        self.shared
+                            .borrow()
+                            .normalize_key(&src, self.is_wince, &self.cwd);
+                    let _ = self.shared.borrow_mut().nodes.remove(&sk);
+                    self.shared.borrow_mut().write_file(&dst, &bytes);
+                    Ok(1)
+                } else {
+                    self.last_error = 2;
+                    Ok(0)
+                }
+            }
+            _ => self.dispatch_ansi_find_cwd(mem, api, arg),
+        }
+    }
+
+    fn dispatch_ansi_find_cwd(
+        &mut self,
+        mem: &mut dyn GuestMem,
+        api: &str,
+        arg: &dyn Fn(usize, &dyn GuestMem) -> Result<u64, ToolError>,
+    ) -> Result<u64, ToolError> {
+        match api {
+            "GetCurrentDirectoryA" => {
+                let cap = usize::try_from(arg(0, mem)?).unwrap_or(0);
+                let dst = arg(1, mem)?;
+                let b = self.cwd.as_bytes();
+                let len64 = u64::try_from(b.len()).unwrap_or(0);
+                if dst != 0 && cap > b.len() {
+                    mem.write_slice(dst, b)?;
+                    mem.write_u8(dst.wrapping_add(len64), 0)?;
+                }
+                Ok(len64)
+            }
+            "SetCurrentDirectoryA" => {
+                let p = mem.read_cstr(arg(0, mem)?)?;
+                let (disp, key) = self
+                    .shared
+                    .borrow()
+                    .normalize_key(&p, self.is_wince, &self.cwd);
+                if self.shared.borrow().nodes.contains_key(&key) {
+                    self.cwd = disp;
+                    Ok(1)
+                } else {
+                    self.last_error = 3;
+                    Ok(0)
+                }
+            }
+            "GetFullPathNameA" => {
+                let raw = mem.read_cstr(arg(0, mem)?)?;
+                let cap = usize::try_from(arg(1, mem)?).unwrap_or(0);
+                let dst = arg(2, mem)?;
+                let (disp, _) =
+                    self.shared
+                        .borrow()
+                        .normalize_key(&raw, self.is_wince, &self.cwd);
+                let b = disp.as_bytes();
+                let len64 = u64::try_from(b.len()).unwrap_or(0);
+                if dst != 0 && cap > b.len() {
+                    mem.write_slice(dst, b)?;
+                    mem.write_u8(dst.wrapping_add(len64), 0)?;
+                }
+                Ok(len64)
+            }
+            "FindFirstFileA" => {
+                let pat = mem.read_cstr(arg(0, mem)?)?;
+                let wfd = arg(1, mem)?;
+                let h = self.find_first(mem, &pat, wfd)?;
+                if h != self.invalid_handle_val()
+                    && let Some(WinHandle::Search { entries, .. }) = self.handles.get(&h).cloned()
+                    && let Some(first) = entries.first()
+                {
+                    Self::write_wfda(mem, wfd, first)?;
+                }
+                Ok(h)
+            }
+            "FindNextFileA" => {
+                let h = arg(0, mem)?;
+                let wfd = arg(1, mem)?;
+                let next_entry =
+                    if let Some(WinHandle::Search { entries, idx }) = self.handles.get_mut(&h) {
+                        if *idx < entries.len() {
+                            let item = entries[*idx].clone();
+                            *idx += 1;
+                            Some(item)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                if let Some(ent) = next_entry {
+                    Self::write_wfda(mem, wfd, &ent)?;
+                    Ok(1)
+                } else {
+                    self.last_error = 18;
+                    Ok(0)
+                }
+            }
+            _ => Err(emu_err(
                 0,
                 ErrCode::InvalidFunction,
-                format!("unhandled Win32/WinCE import `{other}`"),
+                format!("unhandled Win32/WinCE import `{api}`"),
             )),
         }
+    }
+
+    fn write_wfda(
+        mem: &mut dyn GuestMem,
+        wfd_ptr: u64,
+        ent: &(String, String, u32, u64, u32),
+    ) -> Result<(), ToolError> {
+        let (name, short, attrs, size, rep_tag) = ent;
+        mem.write_slice(wfd_ptr, &[0u8; 320])?;
+        mem.write_u32_le(wfd_ptr, *attrs)?;
+        mem.write_u32_le(wfd_ptr.wrapping_add(20), 0x8000_0000)?;
+        mem.write_u32_le(wfd_ptr.wrapping_add(24), 0x01DC_5BE0)?;
+        mem.write_u32_le(
+            wfd_ptr.wrapping_add(28),
+            u32::try_from(*size >> 32).unwrap_or(0),
+        )?;
+        mem.write_u32_le(
+            wfd_ptr.wrapping_add(32),
+            u32::try_from(*size & 0xFFFF_FFFF).unwrap_or(0),
+        )?;
+        mem.write_u32_le(wfd_ptr.wrapping_add(36), *rep_tag)?;
+        let nb = name.as_bytes();
+        let nlen = nb.len().min(259);
+        mem.write_slice(wfd_ptr.wrapping_add(44), &nb[..nlen])?;
+        let sb = short.as_bytes();
+        let slen = sb.len().min(13);
+        mem.write_slice(wfd_ptr.wrapping_add(304), &sb[..slen])?;
+        Ok(())
     }
 
     /// Allocates and registers a simulated worker thread handle (`CreateThread`).
@@ -2070,11 +2458,11 @@ impl WinProcState {
     }
 
     fn write_handle_bytes(&mut self, h: u64, data: &[u8]) {
-        match self.handles.get_mut(&h).cloned() {
+        match self.handles.get_mut(&h) {
             Some(WinHandle::StdOut) => self.stdout.extend_from_slice(data),
             Some(WinHandle::StdErr) => self.stderr.extend_from_slice(data),
             Some(WinHandle::PipeWrite { pipe_id }) => {
-                if let Some(buf) = self.shared.borrow_mut().pipes.get_mut(&pipe_id) {
+                if let Some(buf) = self.shared.borrow_mut().pipes.get_mut(pipe_id) {
                     buf.extend_from_slice(data);
                 }
             }
@@ -2083,9 +2471,9 @@ impl WinProcState {
                 pos,
                 writable: true,
             }) => {
-                if let Some(node) = self.shared.borrow().nodes.get(&key) {
+                if let Some(node) = self.shared.borrow().nodes.get(key.as_str()) {
                     let mut fbuf = node.data.borrow_mut();
-                    let p = usize::try_from(pos).unwrap_or(fbuf.len());
+                    let p = usize::try_from(*pos).unwrap_or(fbuf.len());
                     if p > fbuf.len() {
                         fbuf.resize(p, 0);
                     }
@@ -2095,9 +2483,7 @@ impl WinProcState {
                     }
                     fbuf[p..end].copy_from_slice(data);
                 }
-                if let Some(WinHandle::File { pos: cur, .. }) = self.handles.get_mut(&h) {
-                    *cur = pos.saturating_add(u64::try_from(data.len()).unwrap_or(0));
-                }
+                *pos = pos.saturating_add(u64::try_from(data.len()).unwrap_or(0));
             }
             _ => {}
         }
@@ -2107,7 +2493,7 @@ impl WinProcState {
         if cap == 0 {
             return Vec::new();
         }
-        match self.handles.get(&h).cloned() {
+        match self.handles.get_mut(&h) {
             Some(WinHandle::StdIn) => {
                 let avail = self.stdin_buf.len().saturating_sub(self.stdin_pos).min(cap);
                 let out = self.stdin_buf[self.stdin_pos..self.stdin_pos + avail].to_vec();
@@ -2119,14 +2505,12 @@ impl WinProcState {
                     .shared
                     .borrow()
                     .pipes
-                    .get(&pipe_id)
+                    .get(pipe_id)
                     .map_or_else(Vec::new, |b| {
-                        let n = b.len().saturating_sub(pos).min(cap);
-                        b[pos..pos + n].to_vec()
+                        let n = b.len().saturating_sub(*pos).min(cap);
+                        b[*pos..*pos + n].to_vec()
                     });
-                if let Some(WinHandle::PipeRead { pos: cur, .. }) = self.handles.get_mut(&h) {
-                    *cur += chunk.len();
-                }
+                *pos += chunk.len();
                 chunk
             }
             Some(WinHandle::File { key, pos, .. }) => {
@@ -2134,16 +2518,14 @@ impl WinProcState {
                     .shared
                     .borrow()
                     .nodes
-                    .get(&key)
+                    .get(key.as_str())
                     .map_or_else(Vec::new, |node| {
                         let b = node.data.borrow();
-                        let p = usize::try_from(pos).unwrap_or(b.len()).min(b.len());
+                        let p = usize::try_from(*pos).unwrap_or(b.len()).min(b.len());
                         let n = b.len().saturating_sub(p).min(cap);
                         b[p..p + n].to_vec()
                     });
-                if let Some(WinHandle::File { pos: cur, .. }) = self.handles.get_mut(&h) {
-                    *cur = pos.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
-                }
+                *pos = pos.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
                 chunk
             }
             _ => Vec::new(),
@@ -2246,30 +2628,28 @@ impl WinProcState {
     }
 
     fn seek_handle(&mut self, h: u64, dist: i64, method: u32) -> u64 {
-        let Some(WinHandle::File { key, pos, .. }) = self.handles.get(&h).cloned() else {
+        let Some(WinHandle::File { key, pos, .. }) = self.handles.get_mut(&h) else {
             return 0;
         };
         let file_len = self
             .shared
             .borrow()
             .nodes
-            .get(&key)
+            .get(key.as_str())
             .map_or(0, |n| i64::try_from(n.data.borrow().len()).unwrap_or(0));
         let base = match method {
-            1 => i64::try_from(pos).unwrap_or(0),
+            1 => i64::try_from(*pos).unwrap_or(0),
             2 => file_len,
             _ => 0,
         };
         let next = u64::try_from((base + dist).max(0)).unwrap_or(0);
-        if let Some(WinHandle::File { pos: cur, .. }) = self.handles.get_mut(&h) {
-            *cur = next;
-        }
+        *pos = next;
         next
     }
 
-    fn find_first<M: GuestMem>(
+    fn find_first(
         &mut self,
-        mem: &mut M,
+        mem: &mut dyn GuestMem,
         raw_pat: &str,
         wfd_ptr: u64,
     ) -> Result<u64, ToolError> {
@@ -2357,9 +2737,9 @@ impl WinProcState {
         Ok(self.alloc_handle(WinHandle::Search { entries, idx: 1 }))
     }
 
-    fn find_next<M: GuestMem>(
+    fn find_next(
         &mut self,
-        mem: &mut M,
+        mem: &mut dyn GuestMem,
         h: u64,
         wfd_ptr: u64,
     ) -> Result<u64, ToolError> {
@@ -2384,9 +2764,9 @@ impl WinProcState {
         }
     }
 
-    fn write_wfd<M: GuestMem>(
+    fn write_wfd(
         &self,
-        mem: &mut M,
+        mem: &mut dyn GuestMem,
         wfd_ptr: u64,
         ent: &(String, String, u32, u64, u32),
     ) -> Result<(), ToolError> {
@@ -2414,9 +2794,9 @@ impl WinProcState {
         Ok(())
     }
 
-    fn device_io_control<M: GuestMem>(
+    fn device_io_control(
         &self,
-        mem: &mut M,
+        mem: &mut dyn GuestMem,
         h: u64,
         code: u32,
         in_buf: u64,
@@ -2489,9 +2869,9 @@ impl WinProcState {
         }
     }
 
-    fn spawn_process<M: GuestMem>(
+    fn spawn_process(
         &mut self,
-        mem: &mut M,
+        mem: &mut dyn GuestMem,
         app_ptr: u64,
         cmd_ptr: u64,
         si_ptr: u64,

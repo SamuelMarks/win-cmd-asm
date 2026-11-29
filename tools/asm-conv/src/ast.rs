@@ -145,6 +145,326 @@ impl DataWidth {
     }
 }
 
+/// Explicit x86 segment register override (`cs:`, `ds:`, `es:`, `ss:`, `fs:`, `gs:`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SegmentOverride {
+    /// Code segment (`cs:`).
+    Cs,
+    /// Data segment (`ds:`).
+    Ds,
+    /// Extra segment (`es:`).
+    Es,
+    /// Stack segment (`ss:`).
+    Ss,
+    /// FS thread/TIB segment (`fs:`).
+    Fs,
+    /// GS TEB/kernel segment (`gs:`).
+    Gs,
+}
+
+impl SegmentOverride {
+    /// Parses a leading `<seg>:` prefix (requiring non-empty remainder) from `s`.
+    #[must_use]
+    pub fn parse_prefix(s: &str) -> Option<(Self, &str)> {
+        const TABLE: &[(&str, SegmentOverride)] = &[
+            ("cs:", SegmentOverride::Cs),
+            ("ds:", SegmentOverride::Ds),
+            ("es:", SegmentOverride::Es),
+            ("ss:", SegmentOverride::Ss),
+            ("fs:", SegmentOverride::Fs),
+            ("gs:", SegmentOverride::Gs),
+        ];
+        for (pfx, seg) in TABLE {
+            if s.len() > pfx.len()
+                && s.get(..pfx.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+            {
+                return Some((*seg, s[pfx.len()..].trim()));
+            }
+        }
+        None
+    }
+
+    /// Returns the canonical lowercase prefix including trailing colon (e.g. `"cs:"`).
+    #[must_use]
+    pub const fn as_prefix(self) -> &'static str {
+        match self {
+            Self::Cs => "cs:",
+            Self::Ds => "ds:",
+            Self::Es => "es:",
+            Self::Ss => "ss:",
+            Self::Fs => "fs:",
+            Self::Gs => "gs:",
+        }
+    }
+}
+
+/// Explicit memory pointer width qualifier (`byte`, `word`, `dword`, `qword`, `fword`, `tbyte`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PtrSize {
+    /// 8-bit memory operand (`byte` / `BYTE PTR`).
+    Byte,
+    /// 16-bit memory operand (`word` / `WORD PTR`).
+    Word,
+    /// 32-bit memory operand (`dword` / `DWORD PTR`).
+    Dword,
+    /// 64-bit memory operand (`qword` / `QWORD PTR`).
+    Qword,
+    /// 48-bit far pointer (`fword` / `FWORD PTR`).
+    Fword,
+    /// 80-bit extended operand (`tbyte` / `TBYTE PTR`).
+    Tbyte,
+}
+
+impl PtrSize {
+    /// Parses a leading `<width> ` qualifier from `s`, returning `(PtrSize, trimmed_rest)`.
+    #[must_use]
+    pub fn parse_prefix(s: &str) -> Option<(Self, &str)> {
+        const TABLE: &[(&str, PtrSize)] = &[
+            ("byte ", PtrSize::Byte),
+            ("word ", PtrSize::Word),
+            ("dword ", PtrSize::Dword),
+            ("qword ", PtrSize::Qword),
+            ("fword ", PtrSize::Fword),
+            ("tbyte ", PtrSize::Tbyte),
+        ];
+        for (pfx, sz) in TABLE {
+            if s.len() > pfx.len()
+                && s.get(..pfx.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(pfx))
+            {
+                return Some((*sz, s[pfx.len()..].trim()));
+            }
+        }
+        None
+    }
+
+    /// Canonical lowercase width keyword (`"byte"`, `"word"`, `"dword"`, `"qword"`, `"fword"`, `"tbyte"`).
+    #[must_use]
+    pub const fn canonical_kw(self) -> &'static str {
+        match self {
+            Self::Byte => "byte",
+            Self::Word => "word",
+            Self::Dword => "dword",
+            Self::Qword => "qword",
+            Self::Fword => "fword",
+            Self::Tbyte => "tbyte",
+        }
+    }
+
+    /// MASM / `JWasm` pointer-qualified keyword (`"BYTE PTR"`, `"WORD PTR"`, etc.).
+    #[must_use]
+    pub const fn jwasm_ptr_kw(self) -> &'static str {
+        match self {
+            Self::Byte => "BYTE PTR",
+            Self::Word => "WORD PTR",
+            Self::Dword => "DWORD PTR",
+            Self::Qword => "QWORD PTR",
+            Self::Fword => "FWORD PTR",
+            Self::Tbyte => "TBYTE PTR",
+        }
+    }
+
+    /// Width in bytes.
+    #[must_use]
+    pub const fn byte_size(self) -> usize {
+        match self {
+            Self::Byte => 1,
+            Self::Word => 2,
+            Self::Dword => 4,
+            Self::Fword => 6,
+            Self::Qword => 8,
+            Self::Tbyte => 10,
+        }
+    }
+}
+
+/// Atomic lexical/structural component of a canonical [`Expr`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExprAtom {
+    /// Preserved single- or double-quoted character/string literal (`'A'`, `"hello"`).
+    Quoted(String),
+    /// Hexadecimal integer literal (`0x1A` / `0XFF`) stored without `0x` prefix.
+    HexLit {
+        /// `true` when originally written with uppercase `0X`.
+        upper_x: bool,
+        /// Raw hexadecimal digits following `0x` / `0X`.
+        digits: String,
+    },
+    /// Procedure-local label reference `.name` (stored without leading `.`).
+    LocalLabel(String),
+    /// Structure field separator `.` (`PSP.wEnvSeg`), lowered to `_` on `LLVM-MC` and `ARMASM`.
+    MemberDot,
+    /// Section origin token `$$`.
+    SegBase,
+    /// Location counter token `$`.
+    CurrentPc,
+    /// Identifier, register name, or decimal integer token (`[A-Za-z0-9_]+`).
+    Word(String),
+    /// Operators, punctuation, or whitespace preserved verbatim.
+    Punct(String),
+}
+
+/// Structured canonical expression decomposed into [`ExprAtom`]s.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Expr {
+    /// Ordered lexical atoms forming the expression.
+    pub atoms: Vec<ExprAtom>,
+}
+
+impl Expr {
+    /// Returns `true` if the expression contains no atoms.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.atoms.is_empty()
+    }
+
+    /// Returns `true` if any identifier token is a 16-bit x86 base/index register (`bx`, `bp`, `si`, `di`).
+    #[must_use]
+    pub fn has_16bit_addr_reg(&self) -> bool {
+        self.atoms.iter().any(|atom| match atom {
+            ExprAtom::Word(w) | ExprAtom::LocalLabel(w) => {
+                matches!(w.to_ascii_lowercase().as_str(), "bx" | "bp" | "si" | "di")
+            }
+            _ => false,
+        })
+    }
+
+    /// Attempts to evaluate a single-literal unsigned 32-bit integer constant (`42` or `0x2A`).
+    #[must_use]
+    pub fn as_u32_literal(&self) -> Option<u32> {
+        let non_ws: Vec<&ExprAtom> = self
+            .atoms
+            .iter()
+            .filter(|a| !matches!(a, ExprAtom::Punct(p) if p.trim().is_empty()))
+            .collect();
+        match non_ws.as_slice() {
+            [ExprAtom::HexLit { digits, .. }] => u32::from_str_radix(digits, 16).ok(),
+            [ExprAtom::Word(w)] => w.parse::<u32>().ok(),
+            _ => None,
+        }
+    }
+
+    /// Reconstructs the canonical source representation of this expression.
+    #[must_use]
+    pub fn canonical_text(&self) -> String {
+        let mut out = String::new();
+        for atom in &self.atoms {
+            match atom {
+                ExprAtom::Quoted(q) | ExprAtom::Word(q) | ExprAtom::Punct(q) => out.push_str(q),
+                ExprAtom::HexLit { upper_x, digits } => {
+                    out.push_str(if *upper_x { "0X" } else { "0x" });
+                    out.push_str(digits);
+                }
+                ExprAtom::LocalLabel(lbl) => {
+                    out.push('.');
+                    out.push_str(lbl);
+                }
+                ExprAtom::MemberDot => out.push('.'),
+                ExprAtom::SegBase => out.push_str("$$"),
+                ExprAtom::CurrentPc => out.push('$'),
+            }
+        }
+        out
+    }
+}
+
+/// Structured memory reference operand (`[size] [seg: | rel] [addr][!]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MemRef {
+    /// Optional explicit pointer width (`byte`, `word`, `dword`, `qword`, `fword`, `tbyte`).
+    pub size: Option<PtrSize>,
+    /// Optional explicit x86 segment override (`cs:`, `ds:`, `es:`, `ss:`, `fs:`, `gs:`).
+    pub seg: Option<SegmentOverride>,
+    /// Whether RIP-relative `rel` addressing (`[rel sym]`) was specified.
+    pub rip_rel: bool,
+    /// Effective address expression inside `[...]`.
+    pub addr: Expr,
+    /// Whether ARM pre-indexed writeback (`[...]!`) was specified.
+    pub pre_index_wb: bool,
+}
+
+/// Structured canonical instruction operand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Operand {
+    /// Address-of expression `addr(sym)` (`OFFSET sym` on `JWasm`, bare `sym` elsewhere).
+    AddrOf(Expr),
+    /// Explicit short branch target `short <target>`.
+    ShortTarget(Expr),
+    /// Far memory indirect target `far [...]`.
+    FarMem(MemRef),
+    /// Far direct/symbolic target `far <expr>`.
+    FarExpr(Expr),
+    /// Width-qualified non-bracket expression (`dword <expr>`).
+    SizedExpr {
+        /// Explicit width qualifier.
+        size: PtrSize,
+        /// Underlying expression.
+        expr: Expr,
+    },
+    /// Bracketed memory reference (`[...]`, `word [bx]`, `[rel sym]`, `[sp, #-16]!`).
+    Mem(MemRef),
+    /// ARM `#`-prefixed immediate operand (`#imm` / `#expr`).
+    ImmHash(Expr),
+    /// ARM register list enclosed in `{...}` (`{r4, r5, lr}`).
+    BraceList(Expr),
+    /// Register, symbol, label, or general arithmetic expression.
+    Expr(Expr),
+}
+
+/// Structured `ARMv4` / `ARMv7-A` Thumb-2 / `ARM64` canonical pseudo-instruction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArmPseudoOp {
+    /// `uxtw xN, wM` zero-extending 32-to-64 register move (`mov wN, wM`).
+    Uxtw {
+        /// Destination 64-bit `xN` (or `wN`) register.
+        rd: String,
+        /// Source 32-bit `wM` register.
+        rn: String,
+    },
+    /// `adr_sym rd, sym` PC-relative / `MOVW`+`MOVT` / `ADRP`+`ADD` symbol address load.
+    AdrSym {
+        /// Destination general-purpose register.
+        rd: String,
+        /// Target symbol expression.
+        sym: Expr,
+    },
+    /// `mov_imm32 rd, imm` 32-bit constant / structure-offset load.
+    MovImm32 {
+        /// Destination general-purpose register.
+        rd: String,
+        /// Constant or symbolic expression (without leading `#`).
+        imm: Expr,
+    },
+    /// `ldr_sym32 rt, sym` 32-bit word load from symbol address (`rd` used as address/dest).
+    LdrSym32 {
+        /// Destination/address register.
+        rt: String,
+        /// Target symbol expression.
+        sym: Expr,
+    },
+    /// `str_sym32 rt, tmp, sym` 32-bit word store to symbol address via scratch register `tmp`.
+    StrSym32 {
+        /// Value register to store.
+        rt: String,
+        /// Scratch address register.
+        tmp: String,
+        /// Target symbol expression.
+        sym: Expr,
+    },
+    /// `call_iat __imp_ApiName` indirect IAT call via `r12` (`ARM32`) or `x16` (`ARM64`).
+    CallIat {
+        /// Target `__imp_*` IAT slot expression.
+        sym: Expr,
+    },
+    /// `pac_prolog` (`PACIASP`, `HINT #25`) ARM64 pointer-authentication prologue.
+    PacProlog,
+    /// `pac_epilog` (`AUTIASP`, `HINT #29`) ARM64 pointer-authentication epilogue.
+    PacEpilog,
+    /// `bti_c` (`BTI c`, `HINT #34`) ARM64 branch-target-identification landing pad.
+    BtiLanding,
+}
+
 /// Field entry inside a `@struc` declaration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StrucField {
@@ -206,6 +526,8 @@ pub enum Stmt {
         width: DataWidth,
         /// Raw comma-separated item expressions/strings.
         items: String,
+        /// Parsed structured item expression stream.
+        typed_items: Expr,
         /// Source span.
         span: SourceSpan,
     },
@@ -215,8 +537,10 @@ pub enum Stmt {
         label: String,
         /// Scalar width.
         width: DataWidth,
-        /// Element count expression or integer.
+        /// Raw element count expression or integer.
         count_expr: String,
+        /// Parsed structured count expression.
+        typed_count: Expr,
         /// Source span.
         span: SourceSpan,
     },
@@ -238,6 +562,10 @@ pub enum Stmt {
         mnemonic: String,
         /// Parsed comma-separated operand strings in canonical syntax.
         operands: Vec<String>,
+        /// Strongly typed parsed operands matching `operands`.
+        typed_operands: Vec<Operand>,
+        /// Optional classified ARMv4/ARMv7/ARM64 pseudo-operation.
+        arm_pseudo: Option<ArmPseudoOp>,
         /// Source span.
         span: SourceSpan,
     },
@@ -282,8 +610,10 @@ pub enum TopItem {
         doc: DocBlock,
         /// Constant name.
         name: String,
-        /// Constant expression.
+        /// Raw constant expression.
         expr: String,
+        /// Parsed structured constant expression.
+        typed_expr: Expr,
         /// Source span.
         span: SourceSpan,
     },
@@ -334,4 +664,125 @@ pub struct CanonicalModule {
     pub safeseh: Option<String>,
     /// Ordered top-level items.
     pub items: Vec<TopItem>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_formats_sections_widths_segments_and_ptr_sizes() {
+        assert_eq!(BinaryFormat::parse("inc"), Some(BinaryFormat::Include));
+        assert_eq!(BinaryFormat::parse("com"), Some(BinaryFormat::Com));
+        assert_eq!(BinaryFormat::parse("com3part"), Some(BinaryFormat::Com3Part));
+        assert_eq!(BinaryFormat::parse("ne16"), Some(BinaryFormat::Bin16));
+        assert_eq!(BinaryFormat::parse("mz"), Some(BinaryFormat::Mz16));
+        assert_eq!(BinaryFormat::parse("pe32"), Some(BinaryFormat::Coff32));
+        assert_eq!(BinaryFormat::parse("pe64"), Some(BinaryFormat::Coff64));
+        assert_eq!(BinaryFormat::parse("armv4"), Some(BinaryFormat::ArmV4Pe));
+        assert_eq!(BinaryFormat::parse("armv7"), Some(BinaryFormat::ArmV7Pe));
+        assert_eq!(BinaryFormat::parse("arm64"), Some(BinaryFormat::Arm64Pe));
+        assert_eq!(BinaryFormat::parse("bogus"), None);
+
+        assert_eq!(SectionKind::parse("resident"), Some(SectionKind::Resident));
+        assert_eq!(SectionKind::parse("transient"), Some(SectionKind::Transient));
+        assert_eq!(SectionKind::parse("init"), Some(SectionKind::Init));
+        assert_eq!(SectionKind::parse(".text"), Some(SectionKind::Text));
+        assert_eq!(SectionKind::parse("rodata"), Some(SectionKind::Rdata));
+        assert_eq!(SectionKind::parse(".data"), Some(SectionKind::Data));
+        assert_eq!(SectionKind::parse(".bss"), Some(SectionKind::Bss));
+        assert_eq!(SectionKind::parse("unknown"), None);
+
+        assert_eq!(DataWidth::parse("byte").map(DataWidth::byte_size), Some(1));
+        assert_eq!(DataWidth::parse("dw").map(DataWidth::byte_size), Some(2));
+        assert_eq!(DataWidth::parse("dd").map(DataWidth::byte_size), Some(4));
+        assert_eq!(DataWidth::parse("qword").map(DataWidth::byte_size), Some(8));
+        assert_eq!(DataWidth::parse("oword"), None);
+
+        for (raw, expected, pfx) in [
+            ("CS:bx", SegmentOverride::Cs, "cs:"),
+            ("ds:si", SegmentOverride::Ds, "ds:"),
+            ("es:di", SegmentOverride::Es, "es:"),
+            ("ss:bp", SegmentOverride::Ss, "ss:"),
+            ("fs:0x30", SegmentOverride::Fs, "fs:"),
+            ("gs:0x60", SegmentOverride::Gs, "gs:"),
+        ] {
+            assert_eq!(SegmentOverride::parse_prefix(raw), Some((expected, &raw[3..])));
+            assert_eq!(expected.as_prefix(), pfx);
+        }
+        assert_eq!(SegmentOverride::parse_prefix("cs:"), None);
+        assert_eq!(SegmentOverride::parse_prefix("ax:bx"), None);
+
+        for (raw, sz, canon, jw, bytes) in [
+            ("byte [bx]", PtrSize::Byte, "byte", "BYTE PTR", 1),
+            ("WORD [bx]", PtrSize::Word, "word", "WORD PTR", 2),
+            ("dword [eax]", PtrSize::Dword, "dword", "DWORD PTR", 4),
+            ("qword [rax]", PtrSize::Qword, "qword", "QWORD PTR", 8),
+            ("fword [eax]", PtrSize::Fword, "fword", "FWORD PTR", 6),
+            ("tbyte [eax]", PtrSize::Tbyte, "tbyte", "TBYTE PTR", 10),
+        ] {
+            let parsed = PtrSize::parse_prefix(raw);
+            assert_eq!(parsed, Some((sz, &raw[(canon.len() + 1)..])));
+            assert_eq!(sz.canonical_kw(), canon);
+            assert_eq!(sz.jwasm_ptr_kw(), jw);
+            assert_eq!(sz.byte_size(), bytes);
+        }
+        assert_eq!(PtrSize::parse_prefix("byte"), None);
+    }
+
+    #[test]
+    fn expr_and_docblock_helpers_roundtrip() {
+        let mut doc = DocBlock::default();
+        assert!(doc.is_empty());
+        doc.tags.push(("file".into(), "test.asm".into()));
+        assert!(!doc.is_empty());
+        assert_eq!(doc.get("FILE"), Some("test.asm"));
+        assert_eq!(doc.get("missing"), None);
+
+        let empty = Expr::default();
+        assert!(empty.is_empty());
+        assert!(!empty.has_16bit_addr_reg());
+        assert_eq!(empty.as_u32_literal(), None);
+
+        let reg_expr = Expr {
+            atoms: vec![
+                ExprAtom::Word("bx".into()),
+                ExprAtom::Punct(" + ".into()),
+                ExprAtom::HexLit {
+                    upper_x: true,
+                    digits: "10".into(),
+                },
+            ],
+        };
+        assert!(!reg_expr.is_empty());
+        assert!(reg_expr.has_16bit_addr_reg());
+        assert_eq!(reg_expr.as_u32_literal(), None);
+        assert_eq!(reg_expr.canonical_text(), "bx + 0X10");
+
+        let hex_only = Expr {
+            atoms: vec![ExprAtom::HexLit {
+                upper_x: false,
+                digits: "2A".into(),
+            }],
+        };
+        assert_eq!(hex_only.as_u32_literal(), Some(42));
+
+        let dec_only = Expr {
+            atoms: vec![ExprAtom::Word("123".into())],
+        };
+        assert_eq!(dec_only.as_u32_literal(), Some(123));
+
+        let full = Expr {
+            atoms: vec![
+                ExprAtom::Quoted("'x'".into()),
+                ExprAtom::LocalLabel("lp".into()),
+                ExprAtom::Word("PSP".into()),
+                ExprAtom::MemberDot,
+                ExprAtom::Word("seg".into()),
+                ExprAtom::SegBase,
+                ExprAtom::CurrentPc,
+            ],
+        };
+        assert_eq!(full.canonical_text(), "'x'.lpPSP.seg$$$");
+    }
 }

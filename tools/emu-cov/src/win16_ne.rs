@@ -8,14 +8,17 @@ use std::collections::{BTreeMap, VecDeque};
 use wincmd_diag::{ErrCode, ToolError};
 
 /// Target 16-bit Windows release simulated by the `NE` execution harness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Win16Era {
     /// Windows `1.04` (1987): tiled top-level windows (`CW_USEDEFAULT`), `LoadModule` child exec.
+    #[default]
     Win104,
     /// Windows `2.03` (1987): overlapping windows, `LoadModule` child exec, LIM EMS 4.0 support.
     Win203,
     /// Windows/286 `2.10` (1988): 80286 Standard-Mode Protected Mode (`PROTMODE`).
     Win210_286,
+    /// Windows `3.00` (1990): Protected-Mode `0x0003` with `WinExec` / `GetFreeSpace` (pre-`TOOLHELP`).
+    Win300,
     /// Windows `3.10` (1992): `WinExec`, `SHELL.DLL` drag-drop, `TOOLHELP.DLL` memory inspection.
     Win310,
     /// Windows for Workgroups `3.11` (1993): adds `WNetAddConnection` / `WNetCancelConnection` UNC.
@@ -32,6 +35,7 @@ impl Win16Era {
             Self::Win104 => 0x0401,
             Self::Win203 => 0x0302,
             Self::Win210_286 => 0x0A02,
+            Self::Win300 => 0x0003,
             Self::Win310 => 0x0A03,
             Self::Wfw311 => 0x0B03,
             Self::Win320Cjk => 0x1403,
@@ -326,6 +330,7 @@ struct LoadedSegments {
 }
 
 /// Complete runtime state for a loaded 16-bit Windows `NE` Protected-Mode session.
+#[derive(Default)]
 pub struct Win16State {
     /// Simulated Windows 1.x / 2.x / 3.x OS release.
     pub era: Win16Era,
@@ -747,6 +752,10 @@ impl DosVm {
         cmdline_sel
     }
 
+    fn pm_mut(&mut self) -> &mut Win16State {
+        self.pmode.get_or_insert_default()
+    }
+
     /// Enqueues a 16-bit Windows message (`WM_*`) to be delivered to the loaded `NE` task.
     pub fn push_win16_msg(&mut self, message: u16, wparam: u16, lparam: u32) {
         if let Some(pm) = &mut self.pmode {
@@ -805,28 +814,22 @@ impl DosVm {
         };
         match pm.ldt.get(&seg) {
             None => {
-                if self.gp_fault.is_none() {
-                    self.gp_fault = Some(format!(
-                        "#GP(0x{seg:04X}): memory access through unallocated Protected-Mode selector"
-                    ));
-                }
+                self.gp_fault = Some(format!(
+                    "#GP(0x{seg:04X}): memory access through unallocated Protected-Mode selector"
+                ));
                 0
             }
             Some(desc) => {
                 if usize::from(off) > desc.limit {
-                    if self.gp_fault.is_none() {
-                        self.gp_fault = Some(format!(
-                            "#GP(0x{seg:04X}:0x{off:04X}): offset exceeds segment limit 0x{:04X}",
-                            desc.limit
-                        ));
-                    }
+                    self.gp_fault = Some(format!(
+                        "#GP(0x{seg:04X}:0x{off:04X}): offset exceeds segment limit 0x{:04X}",
+                        desc.limit
+                    ));
                     0
                 } else if is_write && !desc.writable {
-                    if self.gp_fault.is_none() {
-                        self.gp_fault = Some(format!(
-                            "#GP(0x{seg:04X}:0x{off:04X}): illegal write into read-only/code selector"
-                        ));
-                    }
+                    self.gp_fault = Some(format!(
+                        "#GP(0x{seg:04X}:0x{off:04X}): illegal write into read-only/code selector"
+                    ));
                     0
                 } else {
                     (desc.lin_base + usize::from(off)) % crate::MEM_SIZE
@@ -847,9 +850,9 @@ impl DosVm {
         lo | (hi << 16)
     }
 
-    fn invoke_guest_wndproc(&mut self, msg: Win16Msg) -> Result<(), ToolError> {
-        let Some((wnd_cs, wnd_ip)) = self.pmode.as_ref().and_then(|p| p.wndproc) else {
-            return Ok(());
+    fn invoke_guest_wndproc(&mut self, msg: Win16Msg) -> Result<bool, ToolError> {
+        let Some((wnd_cs, wnd_ip)) = self.pm_mut().wndproc else {
+            return Ok(false);
         };
         let ret_ip = self.pop16();
         let ret_cs = self.pop16();
@@ -857,13 +860,11 @@ impl DosVm {
             Win16Api::from_trap_ip(self.ip).map_or(0, Win16Api::pascal_arg_bytes);
         self.regs[4] = self.regs[4].wrapping_add(caller_arg_bytes);
         let expected_sp = self.regs[4];
-        if let Some(pm) = &mut self.pmode {
-            pm.callback_stack.push(SavedCallbackFrame {
-                ret_cs,
-                ret_ip,
-                expected_sp,
-            });
-        }
+        self.pm_mut().callback_stack.push(SavedCallbackFrame {
+            ret_cs,
+            ret_ip,
+            expected_sp,
+        });
         self.push16(msg.hwnd);
         self.push16(msg.message);
         self.push16(msg.wparam);
@@ -874,7 +875,7 @@ impl DosVm {
         self.validate_pmode_sreg(Self::CS, wnd_cs)?;
         self.sregs[Self::CS] = wnd_cs;
         self.ip = wnd_ip;
-        Ok(())
+        Ok(true)
     }
 
     /// Handles execution at [`Win16State::THUNK_CS_SEL`].
@@ -918,40 +919,35 @@ impl DosVm {
     fn handle_win16_kernel(&mut self, api: Win16Api) -> bool {
         match api {
             Win16Api::InitTask => {
-                if let Some(pm) = &self.pmode {
-                    self.regs[0] = 1;
-                    self.regs[1] = pm.heap_size;
-                    self.regs[2] = pm.cmd_show;
-                    self.regs[3] = pm.cmdline_off;
-                    self.sregs[Self::ES] = pm.cmdline_sel;
-                    self.regs[6] = 0;
-                    self.regs[7] = Win16State::HINSTANCE;
-                }
+                let (hs, cs, co, csel) = {
+                    let pm = self.pm_mut();
+                    (pm.heap_size, pm.cmd_show, pm.cmdline_off, pm.cmdline_sel)
+                };
+                self.regs[0] = 1;
+                self.regs[1] = hs;
+                self.regs[2] = cs;
+                self.regs[3] = co;
+                self.sregs[Self::ES] = csel;
+                self.regs[6] = 0;
+                self.regs[7] = Win16State::HINSTANCE;
                 self.flags &= !flags::CF;
             }
             Win16Api::WaitEvent | Win16Api::InitApp | Win16Api::FreeProcInstance => {
                 self.regs[0] = 1;
             }
             Win16Api::GetVersion => {
-                if let Some(pm) = &self.pmode {
-                    self.regs[0] = pm.era.version_word();
-                }
+                self.regs[0] = self.pm_mut().era.version_word();
             }
             Win16Api::SetErrorMode => {
                 let new_mode = self.read_far_arg_u16(0);
-                if let Some(pm) = &mut self.pmode {
-                    let prev = pm.error_mode;
-                    pm.error_mode = new_mode;
-                    self.regs[0] = prev;
-                }
+                let prev = self.pm_mut().error_mode;
+                self.pm_mut().error_mode = new_mode;
+                self.regs[0] = prev;
             }
             Win16Api::GlobalAlloc => self.win16_global_alloc(),
             Win16Api::GlobalLock => {
                 let hmem = self.read_far_arg_u16(0);
-                let valid = self
-                    .pmode
-                    .as_ref()
-                    .is_some_and(|pm| pm.ldt.contains_key(&hmem));
+                let valid = self.pm_mut().ldt.contains_key(&hmem);
                 self.regs[0] = 0;
                 self.regs[2] = if valid { hmem } else { 0 };
             }
@@ -966,16 +962,12 @@ impl DosVm {
             Win16Api::GetProcAddress => self.win16_get_proc_address(),
             Win16Api::LoadModule => {
                 let name = self.read_asciiz(self.read_far_arg_u16(6), self.read_far_arg_u16(4));
-                if let Some(pm) = &mut self.pmode {
-                    pm.launched_modules.push(("LoadModule", name));
-                }
+                self.pm_mut().launched_modules.push(("LoadModule", name));
                 self.regs[0] = 33;
             }
             Win16Api::WinExec => {
                 let cmd = self.read_asciiz(self.read_far_arg_u16(4), self.read_far_arg_u16(2));
-                if let Some(pm) = &mut self.pmode {
-                    pm.launched_modules.push(("WinExec", cmd));
-                }
+                self.pm_mut().launched_modules.push(("WinExec", cmd));
                 self.regs[0] = 33;
             }
             Win16Api::GetFreeSpace => {
@@ -992,10 +984,7 @@ impl DosVm {
             }
             Win16Api::IsDbcsLeadByte => {
                 let ch = (self.read_far_arg_u16(0) & 0xFF) as u8;
-                let is_cjk = self
-                    .pmode
-                    .as_ref()
-                    .is_some_and(|pm| pm.era == Win16Era::Win320Cjk);
+                let is_cjk = self.pm_mut().era == Win16Era::Win320Cjk;
                 self.regs[0] = u16::from(is_cjk && (0x81..=0xFE).contains(&ch));
             }
             _ => return false,
@@ -1009,34 +998,35 @@ impl DosVm {
             .max(16);
         let w_flags = self.read_far_arg_u16(4);
         let tiles = dw_bytes.div_ceil(65_536).max(1);
-        if let Some(pm) = &mut self.pmode {
-            let base_sel = pm.next_global_sel;
-            let base_lin = pm.next_global_lin;
-            if base_lin + tiles * 65_536 <= crate::MEM_SIZE {
-                if (w_flags & 0x0040) != 0 {
-                    self.mem[base_lin..base_lin + dw_bytes].fill(0);
-                }
-                for t in 0..tiles {
-                    let sel = base_sel + u16::try_from(t).unwrap_or(0) * Win16State::AHINCR;
-                    let lim = dw_bytes.saturating_sub(t * 65_536).min(65_536) - 1;
-                    pm.ldt.insert(
-                        sel,
-                        LdtDescriptor {
-                            lin_base: base_lin + t * 65_536,
-                            limit: lim,
-                            executable: false,
-                            writable: true,
-                            discardable: false,
-                        },
-                    );
-                }
-                pm.next_global_sel =
-                    base_sel + u16::try_from(tiles).unwrap_or(1) * Win16State::AHINCR;
-                pm.next_global_lin = (base_lin + dw_bytes + 0x0FFF) & !0x0FFF;
-                self.regs[0] = base_sel;
-            } else {
-                self.regs[0] = 0;
+        let (base_sel, base_lin) = {
+            let pm = self.pm_mut();
+            (pm.next_global_sel, pm.next_global_lin)
+        };
+        if base_lin + tiles * 65_536 <= crate::MEM_SIZE {
+            if (w_flags & 0x0040) != 0 {
+                self.mem[base_lin..base_lin + dw_bytes].fill(0);
             }
+            let pm = self.pm_mut();
+            for t in 0..tiles {
+                let sel = base_sel + u16::try_from(t).unwrap_or(0) * Win16State::AHINCR;
+                let lim = dw_bytes.saturating_sub(t * 65_536).min(65_536) - 1;
+                pm.ldt.insert(
+                    sel,
+                    LdtDescriptor {
+                        lin_base: base_lin + t * 65_536,
+                        limit: lim,
+                        executable: false,
+                        writable: true,
+                        discardable: false,
+                    },
+                );
+            }
+            pm.next_global_sel =
+                base_sel + u16::try_from(tiles).unwrap_or(1) * Win16State::AHINCR;
+            pm.next_global_lin = (base_lin + dw_bytes + 0x0FFF) & !0x0FFF;
+            self.regs[0] = base_sel;
+        } else {
+            self.regs[0] = 0;
         }
     }
 
@@ -1158,9 +1148,8 @@ impl DosVm {
             tmp.push(self.read_u8(buf_sel, buf_off.wrapping_add(u16::try_from(i).unwrap_or(0))));
         }
         if let Some(of) = self.handles.get_mut(&hf) {
-            let path = of.path.clone();
             let pos = of.pos;
-            let entry = self.vfs.entry(path).or_default();
+            let entry = self.vfs.entry(of.path.clone()).or_default();
             if count == 0 {
                 entry.truncate(pos);
             } else {
@@ -1169,9 +1158,7 @@ impl DosVm {
                 }
                 entry[pos..pos + count].copy_from_slice(&tmp);
             }
-            if let Some(of2) = self.handles.get_mut(&hf) {
-                of2.pos = pos + count;
-            }
+            of.pos = pos + count;
             self.regs[0] = u16::try_from(count).unwrap_or(0);
         } else {
             self.regs[0] = 0xFFFF;
@@ -1222,16 +1209,14 @@ impl DosVm {
                 let wc_sel = self.read_far_arg_u16(2);
                 let wnd_ip = self.read_u16(wc_sel, wc_off.wrapping_add(2));
                 let wnd_cs = self.read_u16(wc_sel, wc_off.wrapping_add(4));
-                if let Some(pm) = &mut self.pmode {
-                    pm.wndproc = Some((wnd_cs, wnd_ip));
-                }
+                self.pm_mut().wndproc = Some((wnd_cs, wnd_ip));
                 self.regs[0] = 0xC001;
             }
             Win16Api::CreateWindow => self.win16_create_window(),
             Win16Api::GetClientRect => {
                 let rc_off = self.read_far_arg_u16(0);
                 let rc_sel = self.read_far_arg_u16(2);
-                let (cw, ch) = self.pmode.as_ref().map_or((640, 300), |p| p.client_size);
+                let (cw, ch) = self.pm_mut().client_size;
                 self.write_u16(rc_sel, rc_off, 0);
                 self.write_u16(rc_sel, rc_off.wrapping_add(2), 0);
                 self.write_u16(rc_sel, rc_off.wrapping_add(4), cw);
@@ -1239,9 +1224,7 @@ impl DosVm {
             }
             Win16Api::SetWindowText => {
                 let txt = self.read_asciiz(self.read_far_arg_u16(2), self.read_far_arg_u16(0));
-                if let Some(pm) = &mut self.pmode {
-                    pm.window_title = txt;
-                }
+                self.pm_mut().window_title = txt;
                 self.regs[0] = 1;
             }
             Win16Api::BeginPaint => {
@@ -1249,20 +1232,18 @@ impl DosVm {
                 self.regs[0] = 0x4001;
             }
             Win16Api::ScrollWindow => {
-                if let Some(pm) = &mut self.pmode {
-                    pm.scroll_calls = pm.scroll_calls.saturating_add(1);
-                }
+                let pm = self.pm_mut();
+                pm.scroll_calls = pm.scroll_calls.saturating_add(1);
                 self.regs[0] = 1;
             }
             Win16Api::SetScrollPos => {
                 let pos = self.read_far_arg_u16(2);
                 let bar = self.read_far_arg_u16(4);
-                if let Some(pm) = &mut self.pmode {
-                    if bar == 1 {
-                        pm.scroll_pos.0 = pos;
-                    } else {
-                        pm.scroll_pos.1 = pos;
-                    }
+                let pm = self.pm_mut();
+                if bar == 1 {
+                    pm.scroll_pos.0 = pos;
+                } else {
+                    pm.scroll_pos.1 = pos;
                 }
                 self.regs[0] = pos;
             }
@@ -1275,13 +1256,13 @@ impl DosVm {
         match api {
             Win16Api::UpdateWindow => {
                 self.regs[0] = 1;
-                self.invoke_guest_wndproc(Win16Msg {
+                let jumped = self.invoke_guest_wndproc(Win16Msg {
                     hwnd: Win16State::HWND_MAIN,
                     message: 0x000F,
                     wparam: 0,
                     lparam: 0,
                 })?;
-                Ok(Some(true))
+                Ok(Some(jumped))
             }
             Win16Api::DispatchMessage => {
                 let msg_off = self.read_far_arg_u16(0);
@@ -1293,26 +1274,23 @@ impl DosVm {
                 let lhi = u32::from(self.read_u16(msg_sel, msg_off.wrapping_add(8)));
                 self.regs[0] = 0;
                 self.regs[2] = 0;
-                self.invoke_guest_wndproc(Win16Msg {
+                let jumped = self.invoke_guest_wndproc(Win16Msg {
                     hwnd,
                     message,
                     wparam,
                     lparam: llo | (lhi << 16),
                 })?;
-                Ok(Some(true))
+                Ok(Some(jumped))
             }
             Win16Api::GetMessage => {
                 let msg_off = self.read_far_arg_u16(6);
                 let msg_sel = self.read_far_arg_u16(8);
-                let next_msg = if let Some(pm) = &mut self.pmode {
-                    if let Some(code) = pm.quit_posted {
-                        self.exit_code = code;
-                        None
-                    } else {
-                        pm.msg_queue.pop_front()
-                    }
-                } else {
+                let quit = self.pm_mut().quit_posted;
+                let next_msg = if let Some(code) = quit {
+                    self.exit_code = code;
                     None
+                } else {
+                    self.pm_mut().msg_queue.pop_front()
                 };
                 if let Some(m) = next_msg {
                     self.write_msg_struct(msg_sel, msg_off, m);
@@ -1336,13 +1314,12 @@ impl DosVm {
                 let remove = self.read_far_arg_u16(0);
                 let msg_off = self.read_far_arg_u16(8);
                 let msg_sel = self.read_far_arg_u16(10);
-                let maybe_m = self.pmode.as_mut().and_then(|pm| {
-                    if (remove & 1) != 0 {
-                        pm.msg_queue.pop_front()
-                    } else {
-                        pm.msg_queue.front().copied()
-                    }
-                });
+                let pm = self.pm_mut();
+                let maybe_m = if (remove & 1) != 0 {
+                    pm.msg_queue.pop_front()
+                } else {
+                    pm.msg_queue.front().copied()
+                };
                 if let Some(m) = maybe_m {
                     self.write_msg_struct(msg_sel, msg_off, m);
                     self.regs[0] = 1;
@@ -1353,9 +1330,7 @@ impl DosVm {
             }
             Win16Api::PostQuitMessage => {
                 let q = (self.read_far_arg_u16(0) & 0xFF) as u8;
-                if let Some(pm) = &mut self.pmode {
-                    pm.quit_posted = Some(q);
-                }
+                self.pm_mut().quit_posted = Some(q);
                 self.exit_code = q;
                 Ok(Some(false))
             }
@@ -1379,34 +1354,31 @@ impl DosVm {
         let y = self.read_far_arg_u16(14);
         let width = self.read_far_arg_u16(12);
         let height = self.read_far_arg_u16(10);
-        if let Some(pm) = &mut self.pmode {
-            pm.window_title.clone_from(&title);
-            pm.created_window = Some(CreatedWindowInfo {
-                class_name,
-                title,
-                style,
-                x,
-                y,
-                width,
-                height,
-            });
-            pm.msg_queue.push_front(Win16Msg {
-                hwnd: Win16State::HWND_MAIN,
-                message: 0x0001,
-                wparam: 0,
-                lparam: 0,
-            });
-        }
+        let pm = self.pm_mut();
+        pm.window_title.clone_from(&title);
+        pm.created_window = Some(CreatedWindowInfo {
+            class_name,
+            title,
+            style,
+            x,
+            y,
+            width,
+            height,
+        });
+        pm.msg_queue.push_front(Win16Msg {
+            hwnd: Win16State::HWND_MAIN,
+            message: 0x0001,
+            wparam: 0,
+            lparam: 0,
+        });
         self.regs[0] = Win16State::HWND_MAIN;
     }
 
     fn handle_win16_gdi_clip_net(&mut self, api: Win16Api) {
         match api {
             Win16Api::OpenClipboard | Win16Api::CloseClipboard | Win16Api::EmptyClipboard => {
-                if api == Win16Api::EmptyClipboard
-                    && let Some(pm) = &mut self.pmode
-                {
-                    pm.clipboard_bytes.clear();
+                if api == Win16Api::EmptyClipboard {
+                    self.pm_mut().clipboard_bytes.clear();
                 }
                 self.regs[0] = 1;
             }
@@ -1420,37 +1392,29 @@ impl DosVm {
                     }
                     copied.push(b);
                 }
-                if let Some(pm) = &mut self.pmode {
-                    pm.clipboard_bytes = copied;
-                }
+                self.pm_mut().clipboard_bytes = copied;
                 self.regs[0] = hmem;
             }
             Win16Api::GetClipboardData => self.win16_get_clipboard_data(),
             Win16Api::CreateCaret => {
                 let h = self.read_far_arg_u16(0);
                 let w = self.read_far_arg_u16(2);
-                if let Some(pm) = &mut self.pmode {
-                    pm.caret.0 = w;
-                    pm.caret.1 = h;
-                }
+                let pm = self.pm_mut();
+                pm.caret.0 = w;
+                pm.caret.1 = h;
             }
             Win16Api::DestroyCaret => {
-                if let Some(pm) = &mut self.pmode {
-                    pm.caret.4 = false;
-                }
+                self.pm_mut().caret.4 = false;
             }
             Win16Api::SetCaretPos => {
                 let y = self.read_far_arg_u16(0);
                 let x = self.read_far_arg_u16(2);
-                if let Some(pm) = &mut self.pmode {
-                    pm.caret.2 = x;
-                    pm.caret.3 = y;
-                }
+                let pm = self.pm_mut();
+                pm.caret.2 = x;
+                pm.caret.3 = y;
             }
             Win16Api::ShowCaret => {
-                if let Some(pm) = &mut self.pmode {
-                    pm.caret.4 = true;
-                }
+                self.pm_mut().caret.4 = true;
             }
             Win16Api::GetStockObject => self.regs[0] = 0x5000 + self.read_far_arg_u16(0),
             Win16Api::SelectObject => self.regs[0] = 0x5000,
@@ -1473,9 +1437,7 @@ impl DosVm {
                         self.read_u8(s_sel, s_off.wrapping_add(u16::try_from(i).unwrap_or(0))),
                     );
                 }
-                if let Some(pm) = &mut self.pmode {
-                    pm.text_out_calls.push((x, y, row));
-                }
+                self.pm_mut().text_out_calls.push((x, y, row));
                 self.regs[0] = 1;
             }
             Win16Api::DragQueryFile => self.win16_drag_query_file(),
@@ -1484,18 +1446,14 @@ impl DosVm {
                     .read_asciiz(self.read_far_arg_u16(2), self.read_far_arg_u16(0))
                     .to_ascii_uppercase();
                 let net = self.read_asciiz(self.read_far_arg_u16(10), self.read_far_arg_u16(8));
-                if let Some(pm) = &mut self.pmode {
-                    pm.unc_connections.insert(loc, net);
-                }
+                self.pm_mut().unc_connections.insert(loc, net);
                 self.regs[0] = 0;
             }
             Win16Api::WNetCancelConnection => {
                 let loc = self
                     .read_asciiz(self.read_far_arg_u16(4), self.read_far_arg_u16(2))
                     .to_ascii_uppercase();
-                if let Some(pm) = &mut self.pmode {
-                    pm.unc_connections.remove(&loc);
-                }
+                self.pm_mut().unc_connections.remove(&loc);
                 self.regs[0] = 0;
             }
             _ => self.regs[0] = 0,
@@ -1503,18 +1461,18 @@ impl DosVm {
     }
 
     fn win16_get_clipboard_data(&mut self) {
-        let clip = self
-            .pmode
-            .as_ref()
-            .map_or_else(Vec::new, |p| p.clipboard_bytes.clone());
+        let clip = self.pm_mut().clipboard_bytes.clone();
         if clip.is_empty() {
             self.regs[0] = 0;
-        } else if let Some(pm) = &mut self.pmode {
-            let sel = pm.next_global_sel;
-            let lin = pm.next_global_lin;
+        } else {
+            let (sel, lin) = {
+                let pm = self.pm_mut();
+                (pm.next_global_sel, pm.next_global_lin)
+            };
             let len = clip.len() + 1;
             self.mem[lin..lin + clip.len()].copy_from_slice(&clip);
             self.mem[lin + clip.len()] = 0;
+            let pm = self.pm_mut();
             pm.ldt.insert(
                 sel,
                 LdtDescriptor {
@@ -1683,7 +1641,7 @@ fn resolve_ordinal_import(module: &str, ordinal: u16) -> Option<Win16Api> {
 const fn resolve_dynamic_ordinal(hmod: u16, ordinal: u16, era: Win16Era) -> Option<Win16Api> {
     let is_3x = matches!(
         era,
-        Win16Era::Win310 | Win16Era::Wfw311 | Win16Era::Win320Cjk
+        Win16Era::Win300 | Win16Era::Win310 | Win16Era::Wfw311 | Win16Era::Win320Cjk
     );
     match (hmod, ordinal) {
         (1, 166) if is_3x => Some(Win16Api::WinExec),
@@ -1700,7 +1658,7 @@ const fn resolve_dynamic_ordinal(hmod: u16, ordinal: u16, era: Win16Era) -> Opti
 fn resolve_dynamic_name(hmod: u16, sym: &str, era: Win16Era) -> Option<Win16Api> {
     let is_3x = matches!(
         era,
-        Win16Era::Win310 | Win16Era::Wfw311 | Win16Era::Win320Cjk
+        Win16Era::Win300 | Win16Era::Win310 | Win16Era::Wfw311 | Win16Era::Win320Cjk
     );
     match (hmod, sym) {
         (1, "WINEXEC") if is_3x => Some(Win16Api::WinExec),

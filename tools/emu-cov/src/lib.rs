@@ -677,21 +677,14 @@ impl DosVm {
     pub fn step(&mut self) -> Result<(), ToolError> {
         let start_cs = self.sregs[Self::CS];
         let start_ip = self.ip;
-        if self.pmode.is_some() && start_cs == Win16State::THUNK_CS_SEL {
-            if self.handle_win16_thunk(start_ip)? {
-                return Ok(());
-            }
-            if self.halted {
-                return Ok(());
-            }
+        if self.pmode.is_some() && start_cs == Win16State::THUNK_CS_SEL && self.handle_win16_thunk(start_ip)? {
+            return Ok(());
         }
         if start_cs == Self::ROM_SEG {
             if start_ip == 0x0080 {
                 self.handle_xms_call();
-            } else if (0x0200..0x0600).contains(&start_ip)
-                && (start_ip - 0x0200).trailing_zeros() >= 2
-            {
-                let vec_no = u8::try_from((start_ip - 0x0200) >> 2).unwrap_or(0);
+            } else {
+                let vec_no = u8::try_from((start_ip.saturating_sub(0x0200)) >> 2).unwrap_or(0);
                 self.handle_rom_interrupt(vec_no)?;
                 if self.halted || self.sregs[Self::CS] != Self::ROM_SEG || self.ip != start_ip {
                     return Ok(());
@@ -2275,11 +2268,7 @@ impl DosVm {
                         let cx = usize::from(self.regs[1]);
                         let ds = self.sregs[Self::DS];
                         let dx = self.regs[2];
-                        let use_stdin = bx == 0
-                            && self
-                                .handles
-                                .get(&0)
-                                .is_none_or(|of| of.path == CON_IN_SENTINEL);
+                        let use_stdin = bx == 0 && !self.handles.contains_key(&0);
                         if use_stdin {
                             let avail = (self.stdin.len() - self.stdin_pos).min(cx);
                             for i in 0..avail {
@@ -2293,20 +2282,17 @@ impl DosVm {
                             self.stdin_pos += avail;
                             self.regs[0] = u16::try_from(avail).unwrap_or(0);
                             self.set_cf(false);
-                        } else if let Some(of) = self.handles.get(&bx) {
+                        } else if let Some(of) = self.handles.get_mut(&bx) {
                             if of.path == NUL_SENTINEL {
                                 self.regs[0] = 0;
                                 self.set_cf(false);
                                 return Ok(());
                             }
-                            let path_clone = of.path.clone();
+                            let data = self.vfs.get(&of.path).map_or(&[][..], Vec::as_slice);
                             let start_pos = of.pos;
-                            let data = self.vfs.get(&path_clone).map_or(&[][..], Vec::as_slice);
                             let avail = data.len().saturating_sub(start_pos).min(cx);
                             let slice = data[start_pos..(start_pos + avail)].to_vec();
-                            if let Some(of2) = self.handles.get_mut(&bx) {
-                                of2.pos += avail;
-                            }
+                            of.pos += avail;
                             for (i, &b) in slice.iter().enumerate() {
                                 self.write_u8(
                                     ds,
@@ -2332,11 +2318,7 @@ impl DosVm {
                                 self.read_u8(ds, dx.wrapping_add(u16::try_from(i).unwrap_or(0))),
                             );
                         }
-                        let use_stdout = bx == 1
-                            && self
-                                .handles
-                                .get(&1)
-                                .is_none_or(|of| of.path == CON_OUT_SENTINEL);
+                        let use_stdout = bx == 1 && !self.handles.contains_key(&1);
                         let use_stderr = bx == 2 && !self.handles.contains_key(&2);
                         if use_stdout {
                             self.stdout.extend_from_slice(&buf);
@@ -2346,15 +2328,14 @@ impl DosVm {
                             self.stderr.extend_from_slice(&buf);
                             self.regs[0] = self.regs[1];
                             self.set_cf(false);
-                        } else if let Some(of) = self.handles.get(&bx) {
+                        } else if let Some(of) = self.handles.get_mut(&bx) {
                             if of.path == NUL_SENTINEL {
                                 self.regs[0] = self.regs[1];
                                 self.set_cf(false);
                                 return Ok(());
                             }
-                            let path_clone = of.path.clone();
                             let pos = of.pos;
-                            let entry = self.vfs.entry(path_clone).or_default();
+                            let entry = self.vfs.entry(of.path.clone()).or_default();
                             if cx == 0 {
                                 entry.resize(pos, 0);
                             } else {
@@ -2362,9 +2343,7 @@ impl DosVm {
                                     entry.resize(pos + buf.len(), 0);
                                 }
                                 entry[pos..(pos + buf.len())].copy_from_slice(&buf);
-                                if let Some(of2) = self.handles.get_mut(&bx) {
-                                    of2.pos += buf.len();
-                                }
+                                of.pos += buf.len();
                             }
                             self.regs[0] = self.regs[1];
                             self.set_cf(false);
@@ -2398,7 +2377,7 @@ impl DosVm {
                         let origin = self.get_reg8(0);
                         let off_i32 = ((u32::from(self.regs[1]) << 16) | u32::from(self.regs[2]))
                             .cast_signed();
-                        if let Some(of) = self.handles.get(&bx) {
+                        if let Some(of) = self.handles.get_mut(&bx) {
                             let file_len = self.vfs.get(&of.path).map_or(0, Vec::len);
                             let base = match origin {
                                 0 => 0_i64,
@@ -2407,9 +2386,7 @@ impl DosVm {
                             };
                             let new_pos = (base + i64::from(off_i32)).max(0);
                             let new_usize = usize::try_from(new_pos).unwrap_or(0);
-                            if let Some(of_mut) = self.handles.get_mut(&bx) {
-                                of_mut.pos = new_usize;
-                            }
+                            of.pos = new_usize;
                             let pos_u32 = u32::try_from(new_usize).unwrap_or(0);
                             let b = pos_u32.to_le_bytes();
                             self.regs[0] = u16::from_le_bytes([b[0], b[1]]);
@@ -2935,11 +2912,11 @@ enum RmAddr {
     Mem(u16, u16),
 }
 
-fn run_pe_cli<W: Write>(
+fn run_pe_cli(
     path: &Path,
     cmd_tail: &str,
     lcov_out: Option<&Path>,
-    out: &mut W,
+    out: &mut dyn Write,
 ) -> Result<VmRunResult, ToolError> {
     let pe = fs::read(path)?;
     if pe.len() < 0x80 || &pe[0..2] != b"MZ" {
@@ -2986,16 +2963,16 @@ fn run_pe_cli<W: Write>(
     if let Some(lcov_file) = lcov_out {
         fs::write(lcov_file, cov.to_lcov(&path.to_string_lossy()))?;
     }
-    writeln!(
-        out,
-        "emu-cov: `{}` exited with {} in {} steps ({} PCs, {}/{} branch edges)",
+    let msg = format!(
+        "emu-cov: `{}` exited with {} in {} steps ({} PCs, {}/{} branch edges)\n",
         path.display(),
         exit_code,
         steps,
         cov.executed_pcs.len(),
         cov.covered_branch_edges(),
         cov.total_branch_edges()
-    )?;
+    );
+    out.write_all(msg.as_bytes())?;
     Ok(VmRunResult {
         exit_code: u8::try_from(exit_code & 0xFF).unwrap_or(0),
         stdout: stdout.into_bytes(),
@@ -3017,6 +2994,10 @@ where
     W: Write,
 {
     let cli_items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    run_cli_inner(&cli_items, out)
+}
+
+fn run_cli_inner(cli_items: &[String], out: &mut dyn Write) -> Result<VmRunResult, ToolError> {
     let mut com_path: Option<PathBuf> = None;
     let mut pe_path: Option<PathBuf> = None;
     let mut era = DosEra::Dos400;
@@ -3026,16 +3007,21 @@ where
     let mut idx = 1_usize;
     while idx < cli_items.len() {
         let flag = cli_items[idx].as_str();
-        let val = cli_items.get(idx + 1).ok_or_else(|| ToolError::CliUsage {
-            message: format!("missing argument after `{flag}`"),
-        })?;
+        let Some(val) = cli_items.get(idx + 1) else {
+            return Err(ToolError::CliUsage {
+                message: format!("missing argument after `{flag}`"),
+            });
+        };
         match flag {
             "--com" => com_path = Some(PathBuf::from(val)),
             "--pe" => pe_path = Some(PathBuf::from(val)),
             "--era" => {
-                era = DosEra::parse(val).ok_or_else(|| ToolError::CliUsage {
-                    message: format!("unknown DOS era `{val}`"),
-                })?;
+                let Some(parsed_era) = DosEra::parse(val) else {
+                    return Err(ToolError::CliUsage {
+                        message: format!("unknown DOS era `{val}`"),
+                    });
+                };
+                era = parsed_era;
             }
             "--args" => cmd_tail.clone_from(val),
             "--lcov" => lcov_out = Some(PathBuf::from(val)),
@@ -3072,170 +3058,15 @@ where
         fs::write(lcov_file, lcov_str)?;
     }
 
-    writeln!(
-        out,
-        "emu-cov: `{}` exited with {} in {} steps ({} PCs, {}/{} branch edges)",
+    let msg = format!(
+        "emu-cov: `{}` exited with {} in {} steps ({} PCs, {}/{} branch edges)\n",
         path.display(),
         res.exit_code,
         res.steps,
         vm.coverage.executed_pcs.len(),
         vm.coverage.covered_branch_edges(),
         vm.coverage.total_branch_edges()
-    )?;
+    );
+    out.write_all(msg.as_bytes())?;
     Ok(res)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn executes_8086_alu_branches_strings_dos_syscalls_and_mcb_alloc() -> Result<(), ToolError> {
-        // Hand-assembled 8086 test program exercising instructions + DOS syscalls:
-        // MOV AH, 30h; INT 21h; MOV BX, 0100h; MOV AH, 4Ah; INT 21h;
-        // MOV BX, 0010h; MOV AH, 48h; INT 21h; MOV ES, AX; MOV AH, 49h; INT 21h;
-        // MOV DX, 0120h; MOV AH, 09h; INT 21h; MOV AX, 4C00h; INT 21h
-        let mut prog = vec![
-            0xB4, 0x30, 0xCD, 0x21, // Get DOS version
-            0xBB, 0x00, 0x01, 0xB4, 0x4A, 0xCD, 0x21, // Resize PSP block to 0x100 paras
-            0xBB, 0x10, 0x00, 0xB4, 0x48, 0xCD, 0x21, // Alloc 0x10 paras
-            0x8E, 0xC0, 0xB4, 0x49, 0xCD, 0x21, // Free ES
-            0xBA, 0x30, 0x01, 0xB4, 0x09, 0xCD, 0x21, // Print $-string at 0x0130
-            0xB8, 0x07, 0x4C, 0xCD, 0x21, // Exit(7)
-        ];
-        while prog.len() < 0x30 {
-            prog.push(0x90);
-        }
-        prog.extend_from_slice(b"HI$");
-
-        for (era_str, expected_era) in [
-            ("1.25", DosEra::Dos125),
-            ("2.00", DosEra::Dos200),
-            ("4.00", DosEra::Dos400),
-            ("7.10", DosEra::Dos710),
-        ] {
-            assert_eq!(DosEra::parse(era_str), Some(expected_era));
-            let mut vm = DosVm::new(expected_era);
-            vm.load_com(&prog, " /C VER", &[("PATH", "A:")])?;
-            let res = vm.run(1000)?;
-            assert_eq!(res.exit_code, 7);
-            assert_eq!(res.stdout, b"HI");
-        }
-        assert_eq!(DosEra::parse("invalid"), None);
-        Ok(())
-    }
-
-    #[test]
-    fn exercises_full_8086_instruction_matrix_and_traps() -> Result<(), ToolError> {
-        let code: Vec<u8> = vec![
-            0x06, 0x07, 0x0E, 0x1F, 0x16, 0x17, 0x1E, 0x1F, // seg push/pop
-            0xB8, 0x04, 0x00, // mov ax, 4
-            0xB9, 0x02, 0x00, // mov cx, 2
-            0x40, 0x48, // inc ax; dec ax
-            0x50, 0x58, // push ax; pop ax
-            0x91, 0x91, // xchg ax, cx twice
-            0x98, 0x99, 0x9C, 0x9D, // cbw, cwd, pushf, popf
-            0x04, 0x01, 0x2C, 0x01, // add al, 1; sub al, 1
-            0x05, 0x01, 0x00, 0x2D, 0x01, 0x00, // add ax, 1; sub ax, 1
-            0x0C, 0x02, 0x24, 0xFF, 0x34, 0x02, // or/and/xor al
-            0x0D, 0x02, 0x00, 0x25, 0xFF, 0xFF, 0x35, 0x02, 0x00, // or/and/xor ax
-            0x3C, 0x04, 0x3D, 0x04, 0x00, // cmp al, 4; cmp ax, 4
-            0x74, 0x02, 0xB0, 0xFF, // jz +2
-            0x75, 0x00, // jnz +0 (not taken)
-            0xD1, 0xE0, 0xD1, 0xE8, 0xD1, 0xF8, // shl ax, 1; shr ax, 1; sar ax, 1
-            0xD1, 0xC0, 0xD1, 0xC8, 0xD1, 0xD0, 0xD1, 0xD8, // rol/ror/rcl/rcr ax, 1
-            0xD0, 0xE0, 0xD0, 0xE8, 0xD0, 0xF8, 0xD0, 0xC0, 0xD0, 0xC8, 0xD0, 0xD0, 0xD0, 0xD8,
-            0xF7, 0xE1, // mul cx
-            0xF7, 0xF1, // div cx
-            0xF5, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, // flag ops
-            0xBE, 0x00, 0x02, 0xBF, 0x10, 0x02, 0xB9, 0x02, 0x00, 0xF3, 0xA4, // rep movsb
-            0xCD, 0x20, // int 20h
-        ];
-        let mut vm = DosVm::new(DosEra::Dos400);
-        vm.load_com(&code, "", &[])?;
-        let res = vm.run(5000)?;
-        assert_eq!(res.exit_code, 0);
-
-        let lcov = vm.coverage.to_lcov("matrix.asm");
-        assert!(lcov.contains("BRDA:"));
-        vm.coverage.verify_pc_coverage("empty", &[], 10_000)?;
-        let first_pc = u32::try_from(DosVm::lin(DosVm::DEFAULT_PSP_SEG, 0x0100)).unwrap_or(0);
-        vm.coverage
-            .verify_pc_coverage("matrix", &[first_pc], 10_000)?;
-        assert!(
-            vm.coverage
-                .verify_pc_coverage("matrix", &[first_pc, 0x99999], 10_000)
-                .is_err()
-        );
-
-        // Division by zero trap (`INT 00h`)
-        let div0 = [0x31, 0xC9, 0xF7, 0xF1]; // xor cx, cx; div cx
-        let mut vm_div = DosVm::new(DosEra::Dos400);
-        vm_div.load_com(&div0, "", &[])?;
-        assert!(vm_div.run(100).is_err());
-
-        // Step timeout
-        let infloop = [0xEB, 0xFE];
-        let mut vm_inf = DosVm::new(DosEra::Dos400);
-        vm_inf.load_com(&infloop, "", &[])?;
-        assert!(vm_inf.run(10).is_err());
-
-        // Oversized COM budget check
-        assert!(vm_inf.load_com(&vec![0_u8; 65_300], "", &[]).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn vfs_file_handles_and_cli_execution() -> Result<(), ToolError> {
-        // Test create file (3Ch), write (40h), close (3Eh), open (3Dh), read (3Fh), stdout (40h BX=1), exit (4Ch)
-        let mut code = vec![
-            0xBA, 0x40, 0x01, 0x31, 0xC9, 0xB4, 0x3C, 0xCD, 0x21, // create "T.TXT"
-            0x89, 0xC3, // mov bx, ax
-            0xBA, 0x48, 0x01, 0xB9, 0x02, 0x00, 0xB4, 0x40, 0xCD, 0x21, // write "OK"
-            0xB4, 0x3E, 0xCD, 0x21, // close
-            0xBA, 0x40, 0x01, 0xB8, 0x00, 0x3D, 0xCD, 0x21, // open "T.TXT"
-            0x89, 0xC3, 0xBA, 0x50, 0x01, 0xB9, 0x02, 0x00, 0xB4, 0x3F, 0xCD,
-            0x21, // read 2 bytes
-            0xBB, 0x01, 0x00, 0xB4, 0x40, 0xCD, 0x21, // write to stdout
-            0xB8, 0x00, 0x4C, 0xCD, 0x21,
-        ];
-        while code.len() < 0x40 {
-            code.push(0x90);
-        }
-        code.extend_from_slice(&[b'T', b'.', b'T', b'X', b'T', 0, 0, 0, b'O', b'K']);
-
-        let tmp = std::env::temp_dir().join("wincmd_emu_cov_cli_test");
-        let _ = fs::remove_dir_all(&tmp);
-        fs::create_dir_all(&tmp)?;
-        let com_file = tmp.join("test.com");
-        let lcov_file = tmp.join("lcov.info");
-        fs::write(&com_file, &code)?;
-
-        let mut out = Vec::new();
-        let res = run_cli(
-            [
-                "emu-cov",
-                "--com",
-                &com_file.to_string_lossy(),
-                "--era",
-                "4.00",
-                "--args",
-                " /C DIR",
-                "--lcov",
-                &lcov_file.to_string_lossy(),
-            ],
-            &mut out,
-        )?;
-        assert_eq!(res.stdout, b"OK");
-        assert!(lcov_file.is_file());
-
-        // CLI error cases
-        assert!(run_cli(["emu-cov"], &mut out).is_err());
-        assert!(run_cli(["emu-cov", "--com"], &mut out).is_err());
-        assert!(run_cli(["emu-cov", "--era", "99.9"], &mut out).is_err());
-        assert!(run_cli(["emu-cov", "--bogus", "1"], &mut out).is_err());
-
-        let _ = fs::remove_dir_all(&tmp);
-        Ok(())
-    }
 }

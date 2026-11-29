@@ -14,12 +14,25 @@ use std::rc::Rc;
 use wincmd_diag::ToolError;
 
 const CRLF_BYTES: [u8; 2] = [13, 10];
+const CRLF_STR: &str = "\r\n";
 
-const fn crlf() -> &'static str {
-    match core::str::from_utf8(&CRLF_BYTES) {
-        Ok(s) => s,
-        Err(_) => "",
+fn join_fuzz_workers(
+    seed: u64,
+    handles: Vec<std::thread::ScopedJoinHandle<'_, Result<(), ToolError>>>,
+) -> Result<(), ToolError> {
+    for h in handles {
+        match h.join() {
+            Ok(r) => r?,
+            Err(_) => {
+                return Err(ToolError::DiffFuzz {
+                    seed,
+                    case_index: 0,
+                    details: String::from("worker thread panicked"),
+                });
+            }
+        }
     }
+    Ok(())
 }
 
 /// Deterministic 64-bit `SplitMix64` PRNG requiring zero external crate dependencies.
@@ -182,19 +195,7 @@ pub fn run_differential_com_fuzz(
                 Ok(())
             }));
         }
-        for h in handles {
-            match h.join() {
-                Ok(r) => r?,
-                Err(_) => {
-                    return Err(ToolError::DiffFuzz {
-                        seed,
-                        case_index: 0,
-                        details: String::from("worker thread panicked"),
-                    });
-                }
-            }
-        }
-        Ok(())
+        join_fuzz_workers(seed, handles)
     })
 }
 
@@ -208,7 +209,7 @@ struct CrossIsaCase {
 }
 
 fn generate_cross_isa_case(rng: &mut SplitMix64, idx: usize) -> CrossIsaCase {
-    let nl = crlf();
+    let nl = CRLF_STR;
     let a = i32::try_from(rng.next_u64() % 80).unwrap_or(0) - 20;
     let b = i32::try_from(rng.next_u64() % 25).unwrap_or(0) + 1;
     let mul = i32::try_from(rng.next_u64() % 5).unwrap_or(0) + 2;
@@ -444,19 +445,7 @@ pub fn run_cross_isa_fuzz(
                 Ok(())
             }));
         }
-        for h in handles {
-            match h.join() {
-                Ok(r) => r?,
-                Err(_) => {
-                    return Err(ToolError::DiffFuzz {
-                        seed,
-                        case_index: 0,
-                        details: String::from("cross-ISA worker thread panicked"),
-                    });
-                }
-            }
-        }
-        Ok(())
+        join_fuzz_workers(seed, handles)
     })
 }
 
@@ -643,21 +632,21 @@ fn run_single_cross_isa_case(
     )
 }
 
-fn probe_reference_cmd_runner() -> Option<(String, Vec<String>)> {
-    if cfg!(windows) {
+fn probe_cmd_runner_with(is_windows: bool, wine_bin: &str) -> Option<(String, Vec<String>)> {
+    if is_windows {
         return Some((
             String::from("cmd.exe"),
             vec![String::from("/d"), String::from("/c")],
         ));
     }
-    let ok = std::process::Command::new("wine")
+    let ok = std::process::Command::new(wine_bin)
         .env("WINEDEBUG", "-all")
         .args(["cmd.exe", "/d", "/c", "ver"])
         .output()
         .is_ok_and(|o| o.status.success());
     if ok {
         Some((
-            String::from("wine"),
+            wine_bin.to_owned(),
             vec![
                 String::from("cmd.exe"),
                 String::from("/d"),
@@ -683,7 +672,21 @@ pub fn verify_against_reference_cmd(
     count: usize,
     suite: &CrossIsaSuite,
 ) -> Result<usize, ToolError> {
-    let Some((prog, base_args)) = probe_reference_cmd_runner() else {
+    verify_against_runner(
+        seed,
+        count,
+        suite,
+        probe_cmd_runner_with(cfg!(windows), "wine"),
+    )
+}
+
+fn verify_against_runner(
+    seed: u64,
+    count: usize,
+    suite: &CrossIsaSuite,
+    runner: Option<(String, Vec<String>)>,
+) -> Result<usize, ToolError> {
+    let Some((prog, base_args)) = runner else {
         return Ok(0);
     };
     let mut rng = SplitMix64::new(seed);
@@ -718,10 +721,8 @@ pub fn verify_against_reference_cmd(
             .env("WINEDEBUG", "-all")
             .output()?;
         let ref_rc = u8::try_from(out.status.code().unwrap_or(0) & 0xFF).unwrap_or(0);
-        let lf = core::str::from_utf8(&[10]).unwrap_or("");
-        let crlf_s = core::str::from_utf8(&CRLF_BYTES).unwrap_or("");
-        let ref_stdout = String::from_utf8_lossy(&out.stdout).replace(crlf_s, lf);
-        let our_stdout = ours.stdout.replace(crlf_s, lf);
+        let ref_stdout = String::from_utf8_lossy(&out.stdout).replace(CRLF_STR, "\n");
+        let our_stdout = ours.stdout.replace(CRLF_STR, "\n");
         let ref_out_txt = fs::read(work.join("OUT.TXT")).ok();
         let ref_in_exists = work.join("IN.TXT").exists();
         let _ = fs::remove_dir_all(&work);
@@ -752,7 +753,6 @@ pub fn verify_against_reference_cmd(
 ///   `diff-fuzz --seed <u64> --cases <N> [--era 4.00] <bin1.com> <bin2.com> [<bin3.com>...]`
 /// - 7-target Cross-ISA mode:
 ///   `diff-fuzz --cross-isa --seed <u64> --cases <N> --build-dir <dir>`
-///
 struct CliConfig {
     seed: u64,
     cases: usize,
@@ -761,6 +761,15 @@ struct CliConfig {
     cross_isa: bool,
     build_dir: PathBuf,
     paths: Vec<PathBuf>,
+}
+
+fn next_cli_val<'a>(collected: &'a [String], idx: usize, flag: &str) -> Result<&'a str, ToolError> {
+    let Some(val) = collected.get(idx + 1) else {
+        return Err(ToolError::CliUsage {
+            message: format!("missing value after `{flag}`"),
+        });
+    };
+    Ok(val.as_str())
 }
 
 fn parse_cli_args(collected: &[String]) -> Result<CliConfig, ToolError> {
@@ -775,26 +784,21 @@ fn parse_cli_args(collected: &[String]) -> Result<CliConfig, ToolError> {
     };
     let mut idx = 1_usize;
     while idx < collected.len() {
-        let next_val = |flag: &str| {
-            collected.get(idx + 1).ok_or_else(|| ToolError::CliUsage {
-                message: format!("missing value after `{flag}`"),
-            })
-        };
         match collected[idx].as_str() {
             "--cross-isa" => {
                 cfg.cross_isa = true;
                 idx += 1;
             }
             "--ref-cmd" => {
-                cfg.ref_cmd_cases = next_val("--ref-cmd")?.parse::<usize>()?;
+                cfg.ref_cmd_cases = next_cli_val(collected, idx, "--ref-cmd")?.parse::<usize>()?;
                 idx += 2;
             }
             "--build-dir" => {
-                cfg.build_dir = PathBuf::from(next_val("--build-dir")?);
+                cfg.build_dir = PathBuf::from(next_cli_val(collected, idx, "--build-dir")?);
                 idx += 2;
             }
             "--seed" => {
-                let val = next_val("--seed")?;
+                let val = next_cli_val(collected, idx, "--seed")?;
                 cfg.seed = if let Some(h) = val.strip_prefix("0x") {
                     u64::from_str_radix(h, 16)?
                 } else {
@@ -803,14 +807,17 @@ fn parse_cli_args(collected: &[String]) -> Result<CliConfig, ToolError> {
                 idx += 2;
             }
             "--cases" => {
-                cfg.cases = next_val("--cases")?.parse::<usize>()?;
+                cfg.cases = next_cli_val(collected, idx, "--cases")?.parse::<usize>()?;
                 idx += 2;
             }
             "--era" => {
-                let val = next_val("--era")?;
-                cfg.era = DosEra::parse(val).ok_or_else(|| ToolError::CliUsage {
-                    message: format!("unknown DOS era `{val}`"),
-                })?;
+                let val = next_cli_val(collected, idx, "--era")?;
+                let Some(parsed_era) = DosEra::parse(val) else {
+                    return Err(ToolError::CliUsage {
+                        message: format!("unknown DOS era `{val}`"),
+                    });
+                };
+                cfg.era = parsed_era;
                 idx += 2;
             }
             other if other.starts_with("--") => {
@@ -839,7 +846,11 @@ where
     W: Write,
 {
     let collected: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
-    let cfg = parse_cli_args(&collected)?;
+    run_cli_inner(&collected, out)
+}
+
+fn run_cli_inner(collected: &[String], out: &mut dyn Write) -> Result<(), ToolError> {
+    let cfg = parse_cli_args(collected)?;
 
     if cfg.cross_isa {
         let suite = CrossIsaSuite::load_from_build_dir(&cfg.build_dir)?;
@@ -849,11 +860,11 @@ where
         } else {
             0
         };
-        writeln!(
-            out,
-            "diff-fuzz: {} 7-target cross-ISA cases (+ {ref_ran} live cmd.exe cases) passed (seed 0x{:X})",
+        let msg = format!(
+            "diff-fuzz: {} 7-target cross-ISA cases (+ {ref_ran} live cmd.exe cases) passed (seed 0x{:X})\n",
             cfg.cases, cfg.seed
-        )?;
+        );
+        out.write_all(msg.as_bytes())?;
         return Ok(());
     }
 
@@ -873,13 +884,13 @@ where
         .collect();
 
     run_differential_com_fuzz(cfg.seed, cfg.cases, cfg.era, &refs)?;
-    writeln!(
-        out,
-        "diff-fuzz: {} differential cases passed across {} binaries (seed 0x{:X})",
+    let msg = format!(
+        "diff-fuzz: {} differential cases passed across {} binaries (seed 0x{:X})\n",
         cfg.cases,
         refs.len(),
         cfg.seed
-    )?;
+    );
+    out.write_all(msg.as_bytes())?;
     Ok(())
 }
 
@@ -899,23 +910,25 @@ mod tests {
 
         let ok_com = [0xB8_u8, 0x00, 0x4C, 0xCD, 0x21];
         let bad_com = [0xB8_u8, 0x01, 0x4C, 0xCD, 0x21];
+        let trio: &[(&str, &[u8])] = &[("nasm", &ok_com), ("fasm", &ok_com), ("jwasm", &ok_com)];
+        let bad_pair: &[(&str, &[u8])] = &[("nasm", &ok_com), ("bad", &bad_com)];
 
         assert!(run_differential_com_fuzz(1, 5, DosEra::Dos400, &[("only", &ok_com)]).is_err());
-        run_differential_com_fuzz(
-            1,
-            25,
-            DosEra::Dos400,
-            &[("nasm", &ok_com), ("fasm", &ok_com), ("jwasm", &ok_com)],
-        )?;
-        assert!(
-            run_differential_com_fuzz(
-                1,
-                5,
-                DosEra::Dos400,
-                &[("nasm", &ok_com), ("bad", &bad_com)]
-            )
-            .is_err()
-        );
+        run_differential_com_fuzz(1, 25, DosEra::Dos400, trio)?;
+        run_differential_com_fuzz(2, 4, DosEra::Dos125, trio)?;
+        assert!(run_differential_com_fuzz(1, 5, DosEra::Dos400, bad_pair).is_err());
+
+        // Exercise worker panic recovery in join_fuzz_workers
+        let panic_res = std::thread::scope(|s| {
+            let h = s.spawn(|| -> Result<(), ToolError> {
+                std::panic::resume_unwind(Box::new("simulated worker panic"))
+            });
+            join_fuzz_workers(7, vec![h])
+        });
+        assert!(panic_res.is_err());
+
+        assert!(probe_cmd_runner_with(true, "wine").is_some());
+        assert!(probe_cmd_runner_with(false, "/nonexistent_wine_binary_xyz").is_none());
 
         let tmp = std::env::temp_dir().join("wincmd_diff_fuzz_cli_test");
         let _ = fs::remove_dir_all(&tmp);
@@ -924,54 +937,91 @@ mod tests {
         let f2 = tmp.join("b.com");
         fs::write(&f1, ok_com)?;
         fs::write(&f2, ok_com)?;
+        let f1s = f1.to_string_lossy().into_owned();
+        let f2s = f2.to_string_lossy().into_owned();
+        let tmps = tmp.to_string_lossy().into_owned();
 
         let mut out = Vec::new();
-        run_cli(
-            [
-                "diff-fuzz",
-                "--seed",
-                "0x1234",
-                "--cases",
-                "10",
-                "--era",
-                "2.00",
-                &f1.to_string_lossy(),
-                &f2.to_string_lossy(),
-            ],
-            &mut out,
-        )?;
-        run_cli(
-            [
-                "diff-fuzz",
-                "--seed",
-                "99",
-                &f1.to_string_lossy(),
-                &f2.to_string_lossy(),
-            ],
-            &mut out,
-        )?;
+        let cli_hex = ["diff-fuzz", "--seed", "0x1234", "--cases", "4", "--era", "2.00", &f1s, &f2s];
+        run_cli(cli_hex, &mut out)?;
+        let cli_dec = ["diff-fuzz", "--seed", "99", "--cases", "2", &f1s, &f2s];
+        run_cli(cli_dec, &mut out)?;
 
         assert!(run_cli(["diff-fuzz"], &mut out).is_err());
         assert!(run_cli(["diff-fuzz", "--seed"], &mut out).is_err());
         assert!(run_cli(["diff-fuzz", "--cases"], &mut out).is_err());
+        assert!(run_cli(["diff-fuzz", "--ref-cmd"], &mut out).is_err());
         assert!(run_cli(["diff-fuzz", "--era"], &mut out).is_err());
         assert!(run_cli(["diff-fuzz", "--era", "bad"], &mut out).is_err());
         assert!(run_cli(["diff-fuzz", "--build-dir"], &mut out).is_err());
-        assert!(
-            run_cli(
-                [
-                    "diff-fuzz",
-                    "--cross-isa",
-                    "--build-dir",
-                    &tmp.to_string_lossy()
-                ],
-                &mut out
-            )
-            .is_err()
-        );
+        let bad_cross = ["diff-fuzz", "--cross-isa", "--build-dir", &tmps];
+        assert!(run_cli(bad_cross, &mut out).is_err());
         assert!(run_cli(["diff-fuzz", "--unknown"], &mut out).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_isa_divergence_and_reference_runner_paths() -> Result<(), ToolError> {
+        let dot = Path::new(".");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(dot);
+        let build_dir = root.join("build");
+        let build_s = build_dir.to_string_lossy().into_owned();
+        let mut out = Vec::new();
+        let ok_no_ref = ["diff-fuzz", "--cross-isa", "--cases", "2", "--build-dir", &build_s];
+        run_cli(ok_no_ref, &mut out)?;
+        let ok_with_ref = ["diff-fuzz", "--cross-isa", "--cases", "1", "--ref-cmd", "1", "--build-dir", &build_s];
+        run_cli(ok_with_ref, &mut out)?;
+
+        let suite = CrossIsaSuite::load_from_build_dir(&build_dir)?;
+        assert_eq!(verify_against_runner(1, 1, &suite, None)?, 0);
+        let true_runner = Some((String::from("sh"), vec![String::from("-c"), String::from("exit 99")]));
+        assert!(verify_against_runner(1, 1, &suite, true_runner).is_err());
+
+        // Exercise armv4_img == None branch
+        let mut no_v4 = CrossIsaSuite::load_from_build_dir(&build_dir)?;
+        no_v4.armv4_img = None;
+        run_cross_isa_fuzz(5, 1, &no_v4)?;
+
+        // Exercise DOS baseline failure
+        let mut bad_dos = CrossIsaSuite::load_from_build_dir(&build_dir)?;
+        bad_dos.dos_imgs = vec![(String::from("stub"), vec![0xB8, 0x00, 0x4C, 0xCD, 0x21])];
+        assert!(run_cross_isa_fuzz(5, 1, &bad_dos).is_err());
+
+        // Exercise Win16 divergence error
+        let mut rng = SplitMix64::new(5);
+        let mut bad_w16_case = generate_cross_isa_case(&mut rng, 0);
+        bad_w16_case.expected_arith = -999_999;
+        assert!(verify_win16_fuzz_case(5, 0, "w16", &suite.win16_imgs[0].1, &bad_w16_case).is_err());
+
+        // Exercise PE vs DOS divergence error using MEM.EXE in place of WINCMD32.EXE
+        let mut bad_pe = CrossIsaSuite::load_from_build_dir(&build_dir)?;
+        let mem_pe = fs::read(build_dir.join("nasm/x86_32/MEM.EXE"))?;
+        bad_pe.x86_32_imgs = vec![(String::from("mem32"), mem_pe)];
+        assert!(run_cross_isa_fuzz(5, 1, &bad_pe).is_err());
+
+        // Exercise missing optional toolchain directories in CrossIsaSuite::load_from_build_dir
+        let min_dir = std::env::temp_dir().join(format!("wincmd_min_suite_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&min_dir);
+        for (sub_dir, bin_name) in [
+            ("nasm/dos16", "WINCMD.COM"),
+            ("nasm/win16", "WINCMD16.EXE"),
+            ("nasm/x86_32", "WINCMD32.EXE"),
+            ("nasm/x86_64", "WINCMD64.EXE"),
+            ("llvm/arm32", "WINCMD_ARM32.EXE"),
+            ("llvm/arm64", "WINCMD_ARM64.EXE"),
+        ] {
+            let dst_dir = min_dir.join(sub_dir);
+            fs::create_dir_all(&dst_dir)?;
+            fs::copy(build_dir.join(sub_dir).join(bin_name), dst_dir.join(bin_name))?;
+        }
+        let min_suite = CrossIsaSuite::load_from_build_dir(&min_dir)?;
+        assert!(min_suite.armv4_img.is_none());
+        let _ = fs::remove_dir_all(&min_dir);
         Ok(())
     }
 }

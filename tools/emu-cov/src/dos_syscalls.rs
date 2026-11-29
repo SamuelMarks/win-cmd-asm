@@ -83,34 +83,12 @@ impl DosVm {
     pub fn norm_vfs_key(&self, raw: &str) -> String {
         let bs_str = String::from(BS);
         let trimmed = raw.trim().replace('/', &bs_str);
-        let a_root_up = format!("A:{BS}");
-        let a_root_lo = format!("a:{BS}");
-        let c_root_up = format!("C:{BS}");
-        let c_root_lo = format!("c:{BS}");
-
-        let (has_drive_or_root, stripped) = trimmed
-            .strip_prefix(&a_root_up)
-            .or_else(|| trimmed.strip_prefix(&a_root_lo))
-            .or_else(|| trimmed.strip_prefix(&c_root_up))
-            .or_else(|| trimmed.strip_prefix(&c_root_lo))
-            .map_or_else(
-                || {
-                    trimmed
-                        .strip_prefix("A:")
-                        .or_else(|| trimmed.strip_prefix("a:"))
-                        .or_else(|| trimmed.strip_prefix("C:"))
-                        .or_else(|| trimmed.strip_prefix("c:"))
-                        .map_or_else(
-                            || {
-                                trimmed
-                                    .strip_prefix(BS)
-                                    .map_or((false, trimmed.as_str()), |rest| (true, rest))
-                            },
-                            |rest| (false, rest),
-                        )
-                },
-                |rest| (true, rest),
-            );
+        let (has_drive_or_root, stripped) = match trimmed.as_bytes() {
+            [b'A' | b'a' | b'C' | b'c', b':', BS_BYTE, ..] => (true, &trimmed[3..]),
+            [b'A' | b'a' | b'C' | b'c', b':', ..] => (false, &trimmed[2..]),
+            [BS_BYTE, ..] => (true, &trimmed[1..]),
+            _ => (false, trimmed.as_str()),
+        };
 
         if stripped.is_empty() || stripped == "." {
             return if has_drive_or_root {
@@ -427,17 +405,17 @@ impl DosVm {
                 }
             }
             0x13 => {
-                let keys: Vec<String> = self
-                    .vfs
-                    .keys()
-                    .filter(|k| {
-                        let clean = Self::strip_a_root(k);
-                        let ro = self.vfs_meta.get(*k).is_some_and(|m| (m.attr & 0x01) != 0);
-                        !ro && Self::key_to_fcb83(clean)
-                            .is_some_and(|c| Self::fcb_pat_matches((name, ext), (c.0, c.1)))
-                    })
-                    .cloned()
-                    .collect();
+                let mut keys = Vec::new();
+                for k in self.vfs.keys() {
+                    let clean = Self::strip_a_root(k);
+                    let ro = self.vfs_meta.get(k).is_some_and(|m| (m.attr & 0x01) != 0);
+                    if !ro
+                        && let Some(c) = Self::key_to_fcb83(clean)
+                        && Self::fcb_pat_matches((name, ext), (c.0, c.1))
+                    {
+                        keys.push(k.clone());
+                    }
+                }
                 if keys.is_empty() {
                     self.set_reg8(0, 0xFF);
                 } else {
@@ -450,45 +428,40 @@ impl DosVm {
             }
             0x17 => {
                 let (dst_pat_n, dst_pat_e) = self.fcb_name_at(ds, fcb_off.wrapping_add(16));
-                let keys: Vec<String> = self
-                    .vfs
-                    .keys()
-                    .filter(|k| {
-                        let clean = Self::strip_a_root(k);
-                        Self::key_to_fcb83(clean)
-                            .is_some_and(|c| Self::fcb_pat_matches((name, ext), (c.0, c.1)))
-                    })
-                    .cloned()
-                    .collect();
-                if keys.is_empty() {
+                let mut matched = Vec::new();
+                for k in self.vfs.keys() {
+                    let clean = Self::strip_a_root(k);
+                    if let Some((sn, se)) = Self::key_to_fcb83(clean)
+                        && Self::fcb_pat_matches((name, ext), (sn, se))
+                    {
+                        matched.push((k.clone(), sn, se));
+                    }
+                }
+                if matched.is_empty() {
                     self.set_reg8(0, 0xFF);
                 } else {
-                    for old_k in keys {
-                        let clean = Self::strip_a_root(&old_k);
-                        if let Some((src_n, src_e)) = Self::key_to_fcb83(clean) {
-                            let mut out_n = [b' '; 8];
-                            let mut out_e = [b' '; 3];
-                            for i in 0..8 {
-                                out_n[i] = if dst_pat_n[i] == b'?' {
-                                    src_n[i]
-                                } else {
-                                    dst_pat_n[i]
-                                };
-                            }
-                            for i in 0..3 {
-                                out_e[i] = if dst_pat_e[i] == b'?' {
-                                    src_e[i]
-                                } else {
-                                    dst_pat_e[i]
-                                };
-                            }
-                            let new_k = Self::fcb_to_filename(out_n, out_e);
-                            if let Some(bytes) = self.vfs.remove(&old_k) {
-                                self.vfs.insert(new_k.clone(), bytes);
-                                if let Some(meta) = self.vfs_meta.remove(&old_k) {
-                                    self.vfs_meta.insert(new_k, meta);
-                                }
-                            }
+                    for (old_k, src_n, src_e) in matched {
+                        let mut out_n = [b' '; 8];
+                        let mut out_e = [b' '; 3];
+                        for i in 0..8 {
+                            out_n[i] = if dst_pat_n[i] == b'?' {
+                                src_n[i]
+                            } else {
+                                dst_pat_n[i]
+                            };
+                        }
+                        for i in 0..3 {
+                            out_e[i] = if dst_pat_e[i] == b'?' {
+                                src_e[i]
+                            } else {
+                                dst_pat_e[i]
+                            };
+                        }
+                        let new_k = Self::fcb_to_filename(out_n, out_e);
+                        let bytes = self.vfs.remove(&old_k).unwrap_or_default();
+                        self.vfs.insert(new_k.clone(), bytes);
+                        if let Some(meta) = self.vfs_meta.remove(&old_k) {
+                            self.vfs_meta.insert(new_k, meta);
                         }
                     }
                     self.set_reg8(0, 0x00);
@@ -632,9 +605,7 @@ impl DosVm {
             let raw_pat = self.read_asciiz(self.sregs[Self::DS], self.regs[2]);
             let norm_pat = self.norm_vfs_key(&raw_pat);
             let clean_pat = Self::strip_a_root(&norm_pat);
-            let (dir_pfx, pat_leaf) = clean_pat
-                .rsplit_once(BS)
-                .map_or(("", clean_pat), |(d, f)| (d, f));
+            let (dir_pfx, pat_leaf) = clean_pat.rsplit_once(BS).unwrap_or(("", clean_pat));
             let mut results = Vec::new();
             if (req_attr & 0x0010) != 0 {
                 for d in &self.dirs {
@@ -642,7 +613,7 @@ impl DosVm {
                     if dc.is_empty() {
                         continue;
                     }
-                    let (dp, dl) = dc.rsplit_once(BS).map_or(("", dc), |(p, l)| (p, l));
+                    let (dp, dl) = dc.rsplit_once(BS).unwrap_or(("", dc));
                     if dp == dir_pfx && Self::simple_glob(pat_leaf, dl) {
                         results.push((dl.to_owned(), 0x10_u8, 0_u32));
                     }
@@ -654,7 +625,7 @@ impl DosVm {
                 if (attr & 0x08) != 0 {
                     continue;
                 }
-                let (fp, fl) = clean.rsplit_once(BS).map_or(("", clean), |(p, l)| (p, l));
+                let (fp, fl) = clean.rsplit_once(BS).unwrap_or(("", clean));
                 if fp == dir_pfx && Self::simple_glob(pat_leaf, fl) {
                     results.push((fl.to_owned(), attr, u32::try_from(bytes.len()).unwrap_or(0)));
                 }
@@ -955,23 +926,20 @@ impl DosVm {
                 let raw_pat = self.read_asciiz(ds, dx);
                 let norm_pat = self.norm_vfs_key(&raw_pat);
                 let clean_pat = Self::strip_a_root(&norm_pat);
-                let (dir_pfx, pat_leaf) = clean_pat
-                    .rsplit_once(BS)
-                    .map_or(("", clean_pat), |(d, f)| (d, f));
+                let (dir_pfx, pat_leaf) = clean_pat.rsplit_once(BS).unwrap_or(("", clean_pat));
                 let mut matches = Vec::new();
                 for d in &self.dirs {
-                    let (dp, dl) = d.rsplit_once(BS).map_or(("", d.as_str()), |(p, l)| (p, l));
+                    let (dp, dl) = d.rsplit_once(BS).unwrap_or(("", d.as_str()));
                     if dp == dir_pfx && Self::simple_glob(pat_leaf, dl) {
-                        let lfn = self
-                            .vfs_meta
-                            .get(d)
-                            .filter(|m| !m.lfn_name.is_empty())
-                            .map_or_else(|| dl.to_owned(), |m| m.lfn_name.clone());
-                        let alias = self
-                            .vfs_meta
-                            .get(d)
-                            .filter(|m| !m.short_alias.is_empty())
-                            .map_or_else(|| String::from("LFNDIR~1"), |m| m.short_alias.clone());
+                        let meta = self.vfs_meta.get(d);
+                        let lfn = match meta {
+                            Some(m) if !m.lfn_name.is_empty() => m.lfn_name.clone(),
+                            _ => dl.to_owned(),
+                        };
+                        let alias = match meta {
+                            Some(m) if !m.short_alias.is_empty() => m.short_alias.clone(),
+                            _ => String::from("LFNDIR~1"),
+                        };
                         matches.push((alias, lfn, 0x10, 0));
                     }
                 }
@@ -981,15 +949,17 @@ impl DosVm {
                     if (attr & 0x08) != 0 {
                         continue;
                     }
-                    let (fp, fl) = clean.rsplit_once(BS).map_or(("", clean), |(p, l)| (p, l));
+                    let (fp, fl) = clean.rsplit_once(BS).unwrap_or(("", clean));
                     if fp == dir_pfx && Self::simple_glob(pat_leaf, fl) {
                         let meta = self.vfs_meta.get(k);
-                        let lfn = meta
-                            .filter(|m| !m.lfn_name.is_empty())
-                            .map_or_else(|| fl.to_owned(), |m| m.lfn_name.clone());
-                        let alias = meta
-                            .filter(|m| !m.short_alias.is_empty())
-                            .map_or_else(|| fl.to_owned(), |m| m.short_alias.clone());
+                        let lfn = match meta {
+                            Some(m) if !m.lfn_name.is_empty() => m.lfn_name.clone(),
+                            _ => fl.to_owned(),
+                        };
+                        let alias = match meta {
+                            Some(m) if !m.short_alias.is_empty() => m.short_alias.clone(),
+                            _ => fl.to_owned(),
+                        };
                         matches.push((alias, lfn, attr, u32::try_from(bytes.len()).unwrap_or(0)));
                     }
                 }
@@ -1207,16 +1177,7 @@ impl DosVm {
                 self.set_reg8(4, 0x00);
             }
             0x44 => {
-                if let Some((prev_hdl, prev_page)) = self.ems_mapped
-                    && let Some(buf) = self.ems_store.get_mut(&prev_hdl)
-                {
-                    let frame_lin = Self::lin(0xE000, 0);
-                    let start = prev_page * 16_384;
-                    if start + 16_384 <= buf.len() {
-                        buf[start..(start + 16_384)]
-                            .copy_from_slice(&self.mem[frame_lin..(frame_lin + 16_384)]);
-                    }
-                }
+                self.flush_ems_frame();
                 let hdl = self.regs[2];
                 let log_page = usize::from(self.regs[3]);
                 if let Some(buf) = self.ems_store.get(&hdl) {
@@ -1252,10 +1213,8 @@ impl DosVm {
         {
             let frame_lin = Self::lin(0xE000, 0);
             let start = page * 16_384;
-            if start + 16_384 <= buf.len() {
-                buf[start..(start + 16_384)]
-                    .copy_from_slice(&self.mem[frame_lin..(frame_lin + 16_384)]);
-            }
+            buf[start..(start + 16_384)]
+                .copy_from_slice(&self.mem[frame_lin..(frame_lin + 16_384)]);
         }
     }
 
@@ -1366,23 +1325,24 @@ impl DosVm {
     pub(crate) fn is_nul_device(raw: &str) -> bool {
         let leaf = raw.rsplit([BS, '/']).next().unwrap_or(raw).trim();
         let no_colon = leaf.strip_suffix(':').unwrap_or(leaf);
-        let stem = no_colon.split_once('.').map_or(no_colon, |(s, _)| s).trim();
+        let stem = match no_colon.split_once('.') {
+            Some((s, _)) => s.trim(),
+            None => no_colon.trim(),
+        };
         stem.eq_ignore_ascii_case("NUL")
     }
 
     pub(crate) fn read_stdin_char_for_dos(&mut self) -> u8 {
-        if let Some((path, pos)) = self.handles.get(&0).map(|of| (of.path.clone(), of.pos))
-            && path != CON_IN_SENTINEL
+        if let Some(of) = self.handles.get_mut(&0)
+            && of.path != CON_IN_SENTINEL
         {
-            if path == NUL_SENTINEL {
+            if of.path == NUL_SENTINEL {
                 return 0x1A;
             }
-            let data = self.vfs.get(&path).map_or(&[][..], Vec::as_slice);
-            if pos < data.len() {
-                let b = data[pos];
-                if let Some(of) = self.handles.get_mut(&0) {
-                    of.pos += 1;
-                }
+            let data = self.vfs.get(&of.path).map_or(&[][..], Vec::as_slice);
+            if of.pos < data.len() {
+                let b = data[of.pos];
+                of.pos += 1;
                 return b;
             }
             return 0x1A;
@@ -1397,20 +1357,19 @@ impl DosVm {
     }
 
     pub(crate) fn write_stdout_bytes_for_dos(&mut self, bytes: &[u8]) {
-        if let Some((path, pos)) = self.handles.get(&1).map(|of| (of.path.clone(), of.pos))
-            && path != CON_OUT_SENTINEL
+        if let Some(of) = self.handles.get_mut(&1)
+            && of.path != CON_OUT_SENTINEL
         {
-            if path == NUL_SENTINEL {
+            if of.path == NUL_SENTINEL {
                 return;
             }
-            let entry = self.vfs.entry(path).or_default();
+            let pos = of.pos;
+            let entry = self.vfs.entry(of.path.clone()).or_default();
             if pos + bytes.len() > entry.len() {
                 entry.resize(pos + bytes.len(), 0);
             }
             entry[pos..(pos + bytes.len())].copy_from_slice(bytes);
-            if let Some(of2) = self.handles.get_mut(&1) {
-                of2.pos += bytes.len();
-            }
+            of.pos += bytes.len();
         } else {
             self.stdout.extend_from_slice(bytes);
         }

@@ -661,6 +661,49 @@ impl X86PeVm {
         }
         mem.write_u16_le(env_pos, 0)?;
         os.env_w_addr = ENV_W_ADDR;
+
+        let env_a_addr = ENV_W_ADDR + 0x8000;
+        let mut ansi_env = Vec::with_capacity(512);
+        for (k, v) in defaults {
+            if !env_kv.iter().any(|(ek, _)| ek.eq_ignore_ascii_case(k)) {
+                ansi_env.extend_from_slice(format!("{k}={v}").as_bytes());
+                ansi_env.push(0);
+            }
+        }
+        for (k, v) in env_kv {
+            ansi_env.extend_from_slice(format!("{k}={v}").as_bytes());
+            ansi_env.push(0);
+        }
+        ansi_env.push(0);
+        mem.write_slice(env_a_addr, &ansi_env)?;
+        os.env_a_addr = env_a_addr;
+        Ok(())
+    }
+
+    /// Configures the simulated Windows release (`Win95`/`98`/`Me` or `NT 3.1`..`Windows 11`)
+    /// in both [`WinProcState`] and the guest `PEB` (`OSMajorVersion`, `OSMinorVersion`, `OSBuildNumber`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ToolError::Emulator`] if guest `PEB` pages are unmapped.
+    pub fn set_os_era(
+        &mut self,
+        is_win9x: bool,
+        os_version: (u32, u32, u32),
+    ) -> Result<(), ToolError> {
+        self.os.is_win9x = is_win9x;
+        self.os.os_version = os_version;
+        let peb_addr = TEB_ADDR + 0x1000;
+        let bld16 = u16::try_from(os_version.2 & 0xFFFF).unwrap_or(0);
+        if self.is_64bit {
+            self.mem.write_u32_le(peb_addr + 0x118, os_version.0)?;
+            self.mem.write_u32_le(peb_addr + 0x11C, os_version.1)?;
+            self.mem.write_u16_le(peb_addr + 0x120, bld16)?;
+        } else {
+            self.mem.write_u32_le(peb_addr + 0xA4, os_version.0)?;
+            self.mem.write_u32_le(peb_addr + 0xA8, os_version.1)?;
+            self.mem.write_u16_le(peb_addr + 0xAC, bld16)?;
+        }
         Ok(())
     }
 
@@ -1046,8 +1089,7 @@ impl X86PeVm {
         match imm_bits {
             8 => Ok(i64::from(self.fetch_u8(cur)?.cast_signed()).cast_unsigned()),
             16 => Ok(i64::from(self.fetch_u16(cur)?.cast_signed()).cast_unsigned()),
-            32 => Ok(i64::from(self.fetch_u32(cur)?.cast_signed()).cast_unsigned()),
-            _ => self.fetch_u64(cur),
+            _ => Ok(i64::from(self.fetch_u32(cur)?.cast_signed()).cast_unsigned()),
         }
     }
 
@@ -1522,7 +1564,7 @@ impl X86PeVm {
                     self.push_u32(lo_u32(imm))?;
                 }
             }
-            0x69 | 0x6B => {
+            _ => {
                 let (r, rm) = self.decode_modrm(cur, rex, ctx.seg_base)?;
                 let imm_b = if opcode == 0x6B {
                     8
@@ -1536,7 +1578,6 @@ impl X86PeVm {
                 let prod = Self::signed_mul(src, imm, op_bits, &mut self.flags);
                 self.write_reg(r, op_bits, has_rex, prod);
             }
-            other => return self.step_mid(other, cur, ctx),
         }
         self.ip = *cur;
         Ok(())
@@ -1617,13 +1658,13 @@ impl X86PeVm {
                 self.write_op(rm, if self.is_64bit { 64 } else { 32 }, has_rex, *cur, v)?;
                 self.ip = *cur;
             }
-            0x90..=0x99 => self.step_accum_conv(opcode, *cur, ctx)?,
+            0x90..=0x99 => self.step_accum_conv(opcode, *cur, ctx),
             other => return self.step_upper(other, cur, ctx),
         }
         Ok(())
     }
 
-    fn step_accum_conv(&mut self, opcode: u8, cur: u64, ctx: DecodeCtx) -> Result<(), ToolError> {
+    fn step_accum_conv(&mut self, opcode: u8, cur: u64, ctx: DecodeCtx) {
         let has_rex = ctx.has_rex();
         let op_bits = ctx.op_bits;
         match opcode {
@@ -1649,7 +1690,7 @@ impl X86PeVm {
                     self.regs[0] = i64::from(lo_u32(self.regs[0]).cast_signed()).cast_unsigned();
                 }
             },
-            0x99 => match op_bits {
+            _ => match op_bits {
                 16 => {
                     let s = if (self.regs[0] & 0x8000) != 0 {
                         0xFFFF
@@ -1674,16 +1715,8 @@ impl X86PeVm {
                     };
                 }
             },
-            _ => {
-                return Err(emu_err(
-                    ctx.insn_pc,
-                    ErrCode::InvalidFunction,
-                    format!("unhandled opcode 0x{opcode:02X} at 0x{:X}", ctx.insn_pc),
-                ));
-            }
         }
         self.ip = cur;
-        Ok(())
     }
 
     fn step_string_op(&mut self, opcode: u8, cur: u64, ctx: DecodeCtx) -> Result<(), ToolError> {

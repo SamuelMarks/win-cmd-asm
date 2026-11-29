@@ -63,6 +63,9 @@ make verify        # Cross-assembler equivalence, ISA opcode purity & footprint 
 make test          # Cargo unit + multi-ISA integration tests + 5-ISA emu-cov runs
 make fuzz          # 2,500 DOS cross-assembler + 10,000 7-ISA + 25 live cmd.exe fuzz cases
 make package       # Master 13 reproducible .img, .iso, .zip & .tar.gz artifacts in dist/release/
+make bento-dos     # Live ../bento QEMU MS-DOS 1.25, 2.00 & 4.00 across NASM, FASM & JWasm
+make bento-win     # Host Wine + live ../bento Vagrant Windows (bento/windows-11) verification
+make bento-test    # Run both bento-dos and bento-win suites
 make coverage      # Rust workspace coverage report (requires cargo-llvm-cov)
 make hooks         # Configure .githooks/pre-commit (6-stage lint/build/test/EOL/badge hook)
 make clean         # Remove build/, dist/, and lcov.info

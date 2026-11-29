@@ -677,11 +677,7 @@ impl Arm64Vm {
         if s == levels {
             return None;
         }
-        let mut welem = if s + 1 >= 64 {
-            u64::MAX
-        } else {
-            (1u64 << (s + 1)) - 1
-        };
+        let mut welem = (1u64 << (s + 1)) - 1;
         if r != 0 {
             if esize == 64 {
                 welem = welem.rotate_right(r);
@@ -935,11 +931,7 @@ impl Arm64Vm {
         } else {
             let shift = width - rot_r;
             let len = imm_s + 1;
-            let lmask = if len >= 64 {
-                u64::MAX
-            } else {
-                (1u64 << len) - 1
-            };
+            let lmask = (1u64 << len) - 1;
             let mut val = ((src & lmask) << shift) & mask_w;
             if opc == 0 && ((src >> imm_s) & 1) != 0 && shift + len < width {
                 let top_shift = shift + len;
