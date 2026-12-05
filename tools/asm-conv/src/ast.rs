@@ -674,7 +674,10 @@ mod tests {
     fn parses_formats_sections_widths_segments_and_ptr_sizes() {
         assert_eq!(BinaryFormat::parse("inc"), Some(BinaryFormat::Include));
         assert_eq!(BinaryFormat::parse("com"), Some(BinaryFormat::Com));
-        assert_eq!(BinaryFormat::parse("com3part"), Some(BinaryFormat::Com3Part));
+        assert_eq!(
+            BinaryFormat::parse("com3part"),
+            Some(BinaryFormat::Com3Part)
+        );
         assert_eq!(BinaryFormat::parse("ne16"), Some(BinaryFormat::Bin16));
         assert_eq!(BinaryFormat::parse("mz"), Some(BinaryFormat::Mz16));
         assert_eq!(BinaryFormat::parse("pe32"), Some(BinaryFormat::Coff32));
@@ -685,7 +688,10 @@ mod tests {
         assert_eq!(BinaryFormat::parse("bogus"), None);
 
         assert_eq!(SectionKind::parse("resident"), Some(SectionKind::Resident));
-        assert_eq!(SectionKind::parse("transient"), Some(SectionKind::Transient));
+        assert_eq!(
+            SectionKind::parse("transient"),
+            Some(SectionKind::Transient)
+        );
         assert_eq!(SectionKind::parse("init"), Some(SectionKind::Init));
         assert_eq!(SectionKind::parse(".text"), Some(SectionKind::Text));
         assert_eq!(SectionKind::parse("rodata"), Some(SectionKind::Rdata));
@@ -707,7 +713,10 @@ mod tests {
             ("fs:0x30", SegmentOverride::Fs, "fs:"),
             ("gs:0x60", SegmentOverride::Gs, "gs:"),
         ] {
-            assert_eq!(SegmentOverride::parse_prefix(raw), Some((expected, &raw[3..])));
+            assert_eq!(
+                SegmentOverride::parse_prefix(raw),
+                Some((expected, &raw[3..]))
+            );
             assert_eq!(expected.as_prefix(), pfx);
         }
         assert_eq!(SegmentOverride::parse_prefix("cs:"), None);

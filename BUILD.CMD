@@ -239,7 +239,7 @@ IF /I "%~1"=="fuzz" (
     GOTO :DONE
 )
 IF /I "%~1"=="coverage" (
-    cargo llvm-cov --workspace --summary-only --fail-under-lines 100 --fail-under-functions 100 -- --skip wine_or_native --skip self_host --skip live_win || EXIT /B 1
+    cargo llvm-cov --workspace --summary-only --show-missing-lines --fail-under-lines 100 --fail-under-functions 100 -- --skip wine_or_native --skip self_host --skip live_win || EXIT /B 1
     GOTO :DONE
 )
 GOTO :DONE

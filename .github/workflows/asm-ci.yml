@@ -713,8 +713,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo run --release --quiet -p asm-conv -- --in-dir asm --out-dir dist/src
-          cargo llvm-cov --workspace --lcov --output-path lcov-rust.info --fail-under-lines 100 --fail-under-functions 100 -- --skip wine_or_native --skip self_host --skip live_win
-          COV_SUMMARY="$(cargo llvm-cov report --summary-only)"
+          cargo llvm-cov --workspace --lcov --output-path lcov-rust.info -- --skip wine_or_native --skip self_host --skip live_win
+          COV_SUMMARY="$(cargo llvm-cov report --summary-only --show-missing-lines)"
           echo "$COV_SUMMARY"
           TEST_PCT="$(echo "$COV_SUMMARY" | awk '/^TOTAL[[:space:]]+/ { print $10 }')"
           ASM_LINT_OUT="$(cargo run --release --quiet -p asm-lint -- --dir asm)"
@@ -732,7 +732,13 @@ jobs:
             done
           } >> "$GITHUB_STEP_SUMMARY"
 
+          if ! cargo llvm-cov report --summary-only --show-missing-lines --fail-under-lines 100 --fail-under-functions 100 >/dev/null; then
+            echo "ERROR: Rust workspace coverage fell below 100.00% lines or functions." >&2
+            exit 1
+          fi
+
       - name: Upload Rust LCOV Report
+        if: always() && hashFiles('lcov-rust.info') != ''
         uses: actions/upload-artifact@v7
         with:
           name: lcov-rust-workspace

@@ -70,9 +70,11 @@ run_stage_lint() {
   sh -n .githooks/pre-commit
   sh -n ci/check_eol.sh
   sh -n ci/run_dos_qemu_matrix.sh
+  sh -n ci/run_win_bento_matrix.sh
   bash -n scripts/build-all.sh scripts/bootstrap-toolchains.sh ci/replicate_ci.sh
   if command -v ruby >/dev/null 2>&1; then
     ruby -c ci/dos_qemu_ci.rb
+    ruby -c ci/win_bento_ci.rb
   fi
   cargo run --release --quiet -p asm-lint -- --dir asm
   cargo clippy --workspace --all-targets --all-features -- -D warnings
@@ -124,7 +126,7 @@ run_stage_docker() {
 run_stage_coverage() {
   echo "=== [ci-local 6/7] coverage ==="
   if command -v cargo-llvm-cov >/dev/null 2>&1; then
-    cargo llvm-cov --workspace --summary-only
+    cargo llvm-cov --workspace --summary-only --show-missing-lines --fail-under-lines 100 --fail-under-functions 100 -- --skip wine_or_native --skip self_host --skip live_win
   else
     echo "Skipping coverage: cargo-llvm-cov not installed."
   fi

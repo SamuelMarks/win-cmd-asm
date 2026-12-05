@@ -368,7 +368,15 @@ fn verify_proc_cfg_stack(
                     operands,
                     span,
                 };
-                step_cfg_instruction(ctx, pc, depth, enter_alloc, &insn, label_to_pc, &mut worklist)?;
+                step_cfg_instruction(
+                    ctx,
+                    pc,
+                    depth,
+                    enter_alloc,
+                    &insn,
+                    label_to_pc,
+                    &mut worklist,
+                )?;
             }
         }
     }
@@ -3003,7 +3011,10 @@ mod tests {
             ("jwasm", &[0x8B, 0xC3, 0x85, 0xC3]),
         ];
         verify_binary_equivalence("MOV_MOD11", mod11_pair)?;
-        let rex_pair: &[(&str, &[u8])] = &[("nasm", &[0x4C, 0x89, 0xC3]), ("jwasm", &[0x49, 0x8B, 0xD8])];
+        let rex_pair: &[(&str, &[u8])] = &[
+            ("nasm", &[0x4C, 0x89, 0xC3]),
+            ("jwasm", &[0x49, 0x8B, 0xD8]),
+        ];
         verify_binary_equivalence("X64_REX_MOD11", rex_pair)?;
 
         // Synthetic minimal PE32+ image with .text and .pdata check
@@ -3129,7 +3140,10 @@ mod tests {
             ";; @file f.asm\n;; @isa 8086\n;; @desc d\n@cpu 8086\n@format com\n;; @proc p\n;; @abi d\n;; @in n\n;; @out n\n;; @err n\n;; @clobbers none\n;; @desc d\n@proc p\njmp .a\n.b:\n@align 2\nret\n.a:\npush ax\njz .b\npop ax\njmp .b\n@endproc\n",
         ];
         for bad_src in bad_cases {
-            assert!(check_src(bad_src).is_err(), "expected failure for:\n{bad_src}");
+            assert!(
+                check_src(bad_src).is_err(),
+                "expected failure for:\n{bad_src}"
+            );
         }
         Ok(())
     }
@@ -3138,7 +3152,10 @@ mod tests {
     fn exhaustive_container_purity_edge_cases() -> Result<(), ToolError> {
         assert_eq!(canonical_reg_family(CpuIsa::X86_64, "rsym"), "");
         assert_eq!(extract_dos_mz_payload(b"short"), b"short");
-        assert_eq!(extract_code_payload(b"MZ_short_32_bytes_0123456789ABCD"), b"MZ_short_32_bytes_0123456789ABCD");
+        assert_eq!(
+            extract_code_payload(b"MZ_short_32_bytes_0123456789ABCD"),
+            b"MZ_short_32_bytes_0123456789ABCD"
+        );
         let mut mz = vec![0_u8; 48];
         mz[0..2].copy_from_slice(b"MZ");
         mz[8..10].copy_from_slice(&10_u16.to_le_bytes());
@@ -3205,32 +3222,7 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn exhaustive_stream_equiv_and_workspace_alignment() -> Result<(), ToolError> {
-        assert!(!is_equiv_x86_sib_scale1(0x58, 0x03));
-        assert!(!is_equiv_x86_mod11_pair(0x89, 0xC0, 0x8B, 0xC3));
-        assert!(verify_ia32_stream_equiv("t", "a", &[0x0F, 0xBA, 0xE0], "b", &[0xC3]).is_err());
-        assert!(verify_ia32_stream_equiv("t", "a", &[0xB8, 1], "b", &[0xC3]).is_err());
-        assert!(verify_ia32_stream_equiv("t", "a", &[0xC3], "b", &[0x81, 0xC0, 1]).is_err());
-        assert!(verify_ia32_stream_equiv("t", "a", &[0x8B, 0x80, 1], "b", &[0xC3]).is_err());
-        assert!(verify_ia32_stream_equiv("t", "a", &[0x90, 0xC3], "b", &[0xC3]).is_err());
-        assert!(verify_ia32_stream_equiv("t", "a", &[0xEB, 0x00, 0xC3], "b", &[0x66, 0x90, 0xC3]).is_err());
-        let ia32_s1: &[u8] = &[0x68, 0x00, 0x10, 0x40, 0x00, 0xC8, 4, 0, 0, 0xC2, 4, 0, 0xE2, 0, 0x0F, 0x84, 0, 0, 0, 0, 0x0F, 0xBA, 0xE0, 1, 0x0F, 0xAF, 0xC3, 0x8D, 0x04, 0x28, 0x8D, 0x04, 0x18, 0x66, 0x89, 0xD8, 0xC3];
-        let ia32_s2: &[u8] = &[0x68, 0x00, 0x10, 0x40, 0x00, 0xC8, 4, 0, 0, 0xC2, 4, 0, 0xE2, 0, 0x0F, 0x84, 0, 0, 0, 0, 0x0F, 0xBA, 0xE0, 1, 0x0F, 0xAF, 0xC3, 0x8D, 0x44, 0x05, 0, 0x8D, 0x04, 0x03, 0x66, 0x8B, 0xC3, 0xC3];
-        verify_ia32_stream_equiv("ia32_eq", "n", ia32_s1, "j", ia32_s2)?;
-        let raw_a: &[u8] = &[0xFF, 0x15, 1, 0, 0, 0, 0x8D, 0x04, 0x18];
-        let raw_b: &[u8] = &[0xFF, 0x15, 9, 0, 0, 0, 0x8D, 0x04, 0x03];
-        verify_binary_equivalence("raw_ff15_sib", &[("a", raw_a), ("b", raw_b)])?;
-
-        let dot = Path::new(".");
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().and_then(Path::parent).unwrap_or(dot);
-        assert!(lint_directory(&root.join("asm"))? >= 239);
-        verify_fat83_rel_path("")?;
-        assert!(verify_fat83_rel_path("dos16/a/b/c.asm").is_err());
-        assert!(verify_fat83_rel_path("win16/wincmd_pif.asm").is_err());
-
-        // Synthetic valid MZ, ARMv4, ARMv7 Thumb-2, and ARM64 containers so 100% coverage
-        // holds even when subset CI profiles omit FASM or FASMARM build directories.
+    fn verify_synthetic_mz_and_arm_containers() -> Result<(), ToolError> {
         let mut mz_ok = vec![0_u8; 64];
         mz_ok[0..2].copy_from_slice(b"MZ");
         mz_ok[2..4].copy_from_slice(&32_u16.to_le_bytes());
@@ -3256,7 +3248,11 @@ mod tests {
             pe[opt + 50..opt + 52].copy_from_slice(&min.to_le_bytes());
             pe[opt + 68..opt + 70].copy_from_slice(&3_u16.to_le_bytes());
             pe[opt + 70..opt + 72].copy_from_slice(&0x4160_u16.to_le_bytes());
-            let dd_base = if machine == 0xAA64 { opt + 112 } else { opt + 96 };
+            let dd_base = if machine == 0xAA64 {
+                opt + 112
+            } else {
+                opt + 96
+            };
             pe[dd_base + 16..dd_base + 20].copy_from_slice(&0x2000_u32.to_le_bytes());
             pe[dd_base + 24..dd_base + 28].copy_from_slice(&0x3000_u32.to_le_bytes());
             pe[dd_base + 80..dd_base + 84].copy_from_slice(&0x4000_u32.to_le_bytes());
@@ -3276,16 +3272,80 @@ mod tests {
         let pe_a64_ok = make_valid_arm_pe(0xAA64, 10, 0, &[0xC0, 0x03, 0x5F, 0xD6]);
         verify_binary_purity("syn_v4", CpuIsa::ArmV4, &pe_v4_ok)?;
         verify_binary_purity("syn_v7", CpuIsa::ArmV7, &pe_v7_ok)?;
-        verify_binary_purity("syn_a64", CpuIsa::Arm64, &pe_a64_ok)?;
+        verify_binary_purity("syn_a64", CpuIsa::Arm64, &pe_a64_ok)
+    }
+
+    #[test]
+    fn exhaustive_stream_equiv_and_workspace_alignment() -> Result<(), ToolError> {
+        assert!(!is_equiv_x86_sib_scale1(0x58, 0x03));
+        assert!(!is_equiv_x86_mod11_pair(0x89, 0xC0, 0x8B, 0xC3));
+        assert!(verify_ia32_stream_equiv("t", "a", &[0x0F, 0xBA, 0xE0], "b", &[0xC3]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0xB8, 1], "b", &[0xC3]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0xC3], "b", &[0x81, 0xC0, 1]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0x8B, 0x80, 1], "b", &[0xC3]).is_err());
+        assert!(verify_ia32_stream_equiv("t", "a", &[0x90, 0xC3], "b", &[0xC3]).is_err());
+        assert!(
+            verify_ia32_stream_equiv("t", "a", &[0xEB, 0x00, 0xC3], "b", &[0x66, 0x90, 0xC3])
+                .is_err()
+        );
+        let ia32_s1: &[u8] = &[
+            0x68, 0x00, 0x10, 0x40, 0x00, 0xC8, 4, 0, 0, 0xC2, 4, 0, 0xE2, 0, 0x0F, 0x84, 0, 0, 0,
+            0, 0x0F, 0xBA, 0xE0, 1, 0x0F, 0xAF, 0xC3, 0x8D, 0x04, 0x28, 0x8D, 0x04, 0x18, 0x66,
+            0x89, 0xD8, 0xC3,
+        ];
+        let ia32_s2: &[u8] = &[
+            0x68, 0x00, 0x10, 0x40, 0x00, 0xC8, 4, 0, 0, 0xC2, 4, 0, 0xE2, 0, 0x0F, 0x84, 0, 0, 0,
+            0, 0x0F, 0xBA, 0xE0, 1, 0x0F, 0xAF, 0xC3, 0x8D, 0x44, 0x05, 0, 0x8D, 0x04, 0x03, 0x66,
+            0x8B, 0xC3, 0xC3,
+        ];
+        verify_ia32_stream_equiv("ia32_eq", "n", ia32_s1, "j", ia32_s2)?;
+        let raw_a: &[u8] = &[0xFF, 0x15, 1, 0, 0, 0, 0x8D, 0x04, 0x18];
+        let raw_b: &[u8] = &[0xFF, 0x15, 9, 0, 0, 0, 0x8D, 0x04, 0x03];
+        verify_binary_equivalence("raw_ff15_sib", &[("a", raw_a), ("b", raw_b)])?;
+
+        let dot = Path::new(".");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(dot);
+        assert!(lint_directory(&root.join("asm"))? >= 239);
+        verify_fat83_rel_path("")?;
+        assert!(verify_fat83_rel_path("dos16/a/b/c.asm").is_err());
+        assert!(verify_fat83_rel_path("win16/wincmd_pif.asm").is_err());
+        verify_synthetic_mz_and_arm_containers()?;
 
         let b = root.join("build");
         for (lbl, r1, r2) in [
-            ("WINCMD16.EXE", "nasm/win16/WINCMD16.EXE", "fasm/win16/WINCMD16.EXE"),
-            ("WINCMD16.EXE", "nasm/win16/WINCMD16.EXE", "jwasm/win16/WINCMD16.EXE"),
-            ("WINCMDMZ.EXE", "fasm/dos16/WINCMDMZ.EXE", "jwasm/dos16/WINCMDMZ.EXE"),
-            ("WINCMD32.EXE", "nasm/x86_32/WINCMD32.EXE", "jwasm/x86_32/WINCMD32.EXE"),
-            ("WINCMD64.EXE", "nasm/x86_64/WINCMD64.EXE", "fasm/x86_64/WINCMD64.EXE"),
-            ("WINCMD64.EXE", "nasm/x86_64/WINCMD64.EXE", "jwasm/x86_64/WINCMD64.EXE"),
+            (
+                "WINCMD16.EXE",
+                "nasm/win16/WINCMD16.EXE",
+                "fasm/win16/WINCMD16.EXE",
+            ),
+            (
+                "WINCMD16.EXE",
+                "nasm/win16/WINCMD16.EXE",
+                "jwasm/win16/WINCMD16.EXE",
+            ),
+            (
+                "WINCMDMZ.EXE",
+                "fasm/dos16/WINCMDMZ.EXE",
+                "jwasm/dos16/WINCMDMZ.EXE",
+            ),
+            (
+                "WINCMD32.EXE",
+                "nasm/x86_32/WINCMD32.EXE",
+                "jwasm/x86_32/WINCMD32.EXE",
+            ),
+            (
+                "WINCMD64.EXE",
+                "nasm/x86_64/WINCMD64.EXE",
+                "fasm/x86_64/WINCMD64.EXE",
+            ),
+            (
+                "WINCMD64.EXE",
+                "nasm/x86_64/WINCMD64.EXE",
+                "jwasm/x86_64/WINCMD64.EXE",
+            ),
             ("OPTIONAL", "none/a.exe", "none/b.exe"),
         ] {
             let (p1, p2) = (b.join(r1), b.join(r2));

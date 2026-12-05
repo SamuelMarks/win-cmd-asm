@@ -26,7 +26,10 @@ fn built_toolchains() -> Vec<&'static str> {
         .into_iter()
         .filter(|tc| root.join(format!("build/{tc}/dos16/WINCMD1.COM")).is_file())
         .collect();
-    assert!(!tcs.is_empty(), "at least one DOS16 toolchain must be built");
+    assert!(
+        !tcs.is_empty(),
+        "at least one DOS16 toolchain must be built"
+    );
     tcs
 }
 

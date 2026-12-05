@@ -154,27 +154,102 @@ struct Ia32EraSpec {
     expected: &'static str,
 }
 
+const IA32_ERAS: &[Ia32EraSpec] = &[
+    Ia32EraSpec {
+        label: "Win95",
+        is_9x: true,
+        ver: (4, 0, 950),
+        expected: "1,073,741,824",
+    },
+    Ia32EraSpec {
+        label: "Win98",
+        is_9x: true,
+        ver: (4, 10, 2222),
+        expected: "4,294,967,296",
+    },
+    Ia32EraSpec {
+        label: "WinMe",
+        is_9x: true,
+        ver: (4, 90, 3000),
+        expected: "Windows 95/98/Me",
+    },
+    Ia32EraSpec {
+        label: "NT3.1",
+        is_9x: false,
+        ver: (3, 10, 528),
+        expected: "3.10",
+    },
+    Ia32EraSpec {
+        label: "NT3.5",
+        is_9x: false,
+        ver: (3, 50, 807),
+        expected: "3.50",
+    },
+    Ia32EraSpec {
+        label: "NT3.51",
+        is_9x: false,
+        ver: (3, 51, 1057),
+        expected: "3.51",
+    },
+    Ia32EraSpec {
+        label: "NT4.0",
+        is_9x: false,
+        ver: (4, 0, 1381),
+        expected: "4.0",
+    },
+    Ia32EraSpec {
+        label: "Win2000",
+        is_9x: false,
+        ver: (5, 0, 2195),
+        expected: "5.0",
+    },
+    Ia32EraSpec {
+        label: "WinXP_x86",
+        is_9x: false,
+        ver: (5, 1, 2600),
+        expected: "5.1",
+    },
+    Ia32EraSpec {
+        label: "Vista_x86",
+        is_9x: false,
+        ver: (6, 0, 6002),
+        expected: "6.0",
+    },
+    Ia32EraSpec {
+        label: "Win7_x86",
+        is_9x: false,
+        ver: (6, 1, 7601),
+        expected: "6.1",
+    },
+    Ia32EraSpec {
+        label: "Win8_x86",
+        is_9x: false,
+        ver: (6, 2, 9200),
+        expected: "6.2",
+    },
+    Ia32EraSpec {
+        label: "Win8.1_x86",
+        is_9x: false,
+        ver: (6, 3, 9600),
+        expected: "6.3",
+    },
+    Ia32EraSpec {
+        label: "Win10_x86",
+        is_9x: false,
+        ver: (10, 0, 19045),
+        expected: "10.0",
+    },
+    Ia32EraSpec {
+        label: "Win11_WOW64",
+        is_9x: false,
+        ver: (10, 0, 22631),
+        expected: "10.0",
+    },
+];
+
 #[test]
 fn verifies_win95_98_me_and_nt31_through_win11_ia32_and_x64() -> Result<(), ToolError> {
     let root = repo_root();
-    let ia32_eras: &[Ia32EraSpec] = &[
-        Ia32EraSpec { label: "Win95", is_9x: true, ver: (4, 0, 950), expected: "1,073,741,824" },
-        Ia32EraSpec { label: "Win98", is_9x: true, ver: (4, 10, 2222), expected: "4,294,967,296" },
-        Ia32EraSpec { label: "WinMe", is_9x: true, ver: (4, 90, 3000), expected: "Windows 95/98/Me" },
-        Ia32EraSpec { label: "NT3.1", is_9x: false, ver: (3, 10, 528), expected: "3.10" },
-        Ia32EraSpec { label: "NT3.5", is_9x: false, ver: (3, 50, 807), expected: "3.50" },
-        Ia32EraSpec { label: "NT3.51", is_9x: false, ver: (3, 51, 1057), expected: "3.51" },
-        Ia32EraSpec { label: "NT4.0", is_9x: false, ver: (4, 0, 1381), expected: "4.0" },
-        Ia32EraSpec { label: "Win2000", is_9x: false, ver: (5, 0, 2195), expected: "5.0" },
-        Ia32EraSpec { label: "WinXP_x86", is_9x: false, ver: (5, 1, 2600), expected: "5.1" },
-        Ia32EraSpec { label: "Vista_x86", is_9x: false, ver: (6, 0, 6002), expected: "6.0" },
-        Ia32EraSpec { label: "Win7_x86", is_9x: false, ver: (6, 1, 7601), expected: "6.1" },
-        Ia32EraSpec { label: "Win8_x86", is_9x: false, ver: (6, 2, 9200), expected: "6.2" },
-        Ia32EraSpec { label: "Win8.1_x86", is_9x: false, ver: (6, 3, 9600), expected: "6.3" },
-        Ia32EraSpec { label: "Win10_x86", is_9x: false, ver: (10, 0, 19045), expected: "10.0" },
-        Ia32EraSpec { label: "Win11_WOW64", is_9x: false, ver: (10, 0, 22631), expected: "10.0" },
-    ];
-
     let x64_eras: &[(&str, (u32, u32, u32), &str)] = &[
         ("WinXP_x64", (5, 2, 3790), "5.2"),
         ("Vista_x64", (6, 0, 6002), "6.0"),
@@ -189,7 +264,7 @@ fn verifies_win95_98_me_and_nt31_through_win11_ia32_and_x64() -> Result<(), Tool
         let pe32 = std::fs::read(root.join(format!("build/{tc}/x86_32/WINCMD32.EXE")))?;
         let pe64 = std::fs::read(root.join(format!("build/{tc}/x86_64/WINCMD64.EXE")))?;
 
-        for spec in ia32_eras {
+        for spec in IA32_ERAS {
             let shared = Rc::new(RefCell::new(SharedWinEnv::new(false)));
             shared.borrow_mut().write_file(
                 &format!("C:{BS}probe.txt"),
@@ -203,7 +278,11 @@ fn verifies_win95_98_me_and_nt31_through_win11_ia32_and_x64() -> Result<(), Tool
             )?;
             vm.set_os_era(spec.is_9x, spec.ver)?;
             let res = vm.run_with_coverage(4_000_000, false)?;
-            assert_eq!(res.exit_code, 0, "{tc} {} exit (out={})", spec.label, res.stdout);
+            assert_eq!(
+                res.exit_code, 0,
+                "{tc} {} exit (out={})",
+                spec.label, res.stdout
+            );
             assert!(
                 res.stdout.contains(spec.expected) && res.stdout.contains("ERA_OK"),
                 "{tc} {} expected `{}` + `ERA_OK`, got `{}`",

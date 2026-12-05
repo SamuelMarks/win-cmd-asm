@@ -540,9 +540,7 @@ fn m11_self_host_executes_real_build_cmd_on_arm64() -> Result<(), ToolError> {
         env_full
             .borrow_mut()
             .write_file(&format!("C:{BS}Temp{BS}make.bat"), &make_bat);
-        env_full
-            .borrow_mut()
-            .write_file(&bcmd_path, &build_cmd);
+        env_full.borrow_mut().write_file(&bcmd_path, &build_cmd);
         let long_pad = "X".repeat(620);
         let prec_script = format!(
             "@ECHO OFF\r\nREM {long_pad}\r\nECHO LONG_AFTER_620_OK\r\nIF 1==1 (\r\n    VER >NUL || EXIT /B 1\r\n    ECHO A64_SECOND_LINE_OK || EXIT /B 1\r\n)\r\nVERIFY BAD_ARG 2>NUL && ECHO A64_BAD_AND || ECHO A64_LEFT_ASSOC_OK\r\nSET /A LOOP_SUM=0\r\nFOR /L %%N IN (1,1,45) DO (\r\n    VER >NUL || EXIT /B 1\r\n    SET /A LOOP_SUM=LOOP_SUM+1 || EXIT /B 1\r\n)\r\nCALL ECHO A64_SUM=%%LOOP_SUM%%\r\n"
@@ -552,7 +550,11 @@ fn m11_self_host_executes_real_build_cmd_on_arm64() -> Result<(), ToolError> {
             .borrow_mut()
             .write_file(&prec_path, prec_script.as_bytes());
         let res_prec = run_arm64(&pe, &format!("/C {prec_path}"), env_full)?;
-        assert_eq!(res_prec.exit_code, 0, "{rel} prec_a64 failed: {}", res_prec.stdout);
+        assert_eq!(
+            res_prec.exit_code, 0,
+            "{rel} prec_a64 failed: {}",
+            res_prec.stdout
+        );
         assert!(res_prec.stdout.contains("LONG_AFTER_620_OK"));
         assert!(res_prec.stdout.contains("A64_SECOND_LINE_OK"));
         assert!(res_prec.stdout.contains("A64_LEFT_ASSOC_OK"));

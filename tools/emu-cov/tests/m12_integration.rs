@@ -205,7 +205,10 @@ fn m12_all_228_pe_utility_binaries_headers_zero_crt_and_32k_budget() -> Result<(
             assert_eq!(dll_cnt, 1, "{rel} single static DLL descriptor");
         }
     }
-    assert!(checked_dirs >= 4, "expected at least 4 built PE utility directories, got {checked_dirs}");
+    assert!(
+        checked_dirs >= 4,
+        "expected at least 4 built PE utility directories, got {checked_dirs}"
+    );
     Ok(())
 }
 
@@ -636,7 +639,10 @@ fn m12_arm32_and_arm64_all_19_utilities_functional_and_parity() -> Result<(), To
         verify_arm_utils_part_a(tc, &s32, &s64)?;
         verify_arm_utils_part_b(tc, &s32, &s64)?;
     }
-    assert!(tested >= 1, "at least one ARM toolchain utility suite must be built");
+    assert!(
+        tested >= 1,
+        "at least one ARM toolchain utility suite must be built"
+    );
     Ok(())
 }
 
@@ -970,7 +976,10 @@ fn m12_ia32_and_x64_all_19_utilities_x86_pe_vm_parity() -> Result<(), ToolError>
         verify_x86_utils_part_a(dir32, dir64, &s32, &s64)?;
         verify_x86_utils_part_b(dir32, dir64, &s32, &s64)?;
     }
-    assert!(tested >= 2, "at least NASM and JWasm x86 PE utilities must be built");
+    assert!(
+        tested >= 2,
+        "at least NASM and JWasm x86 PE utilities must be built"
+    );
     Ok(())
 }
 
@@ -1036,10 +1045,7 @@ fn m12_ia32_and_x64_utilities_wine_or_native_execution() -> Result<(), ToolError
     } else {
         "nasm/x86_64"
     };
-    for (arch_dir, shell_exe) in [
-        ("nasm/x86_32", "WINCMD32.EXE"),
-        (x64_dir, "WINCMD64.EXE"),
-    ] {
+    for (arch_dir, shell_exe) in [("nasm/x86_32", "WINCMD32.EXE"), (x64_dir, "WINCMD64.EXE")] {
         let base = root.join("build").join(arch_dir);
         if !can_run_host_pe(&base.join(shell_exe)) {
             continue;

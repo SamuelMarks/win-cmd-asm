@@ -259,47 +259,14 @@ fn emit_floppy_image(
     write_and_record(out_dir, fname, &img, records)
 }
 
-fn master_floppies(
+fn append_full_pe_shells(
     build_dir: &Path,
-    out_dir: &Path,
-    records: &mut Vec<(String, usize, String)>,
+    f_owned: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<(), ToolError> {
-    let dos_dir = build_dir.join("nasm/dos16");
-    let win16_dir = build_dir.join("nasm/win16");
-    let x32_dir = build_dir.join("nasm/x86_32");
-
-    let mut autoexec = Vec::from(&b"@ECHO OFF"[..]);
-    autoexec.extend_from_slice(&[13, 10]);
-    autoexec.extend_from_slice(b"VER");
-    autoexec.extend_from_slice(&[13, 10]);
-    let mut f_owned: Vec<(String, Vec<u8>)> = vec![
-        (String::from("AUTOEXEC.BAT"), autoexec),
-        (String::from("WINCMD.COM"), fs::read(dos_dir.join("WINCMD.COM"))?),
-        (String::from("WINCMD1.COM"), fs::read(dos_dir.join("WINCMD1.COM"))?),
-        (String::from("WINCMD.MSG"), fs::read(dos_dir.join("WINCMD.MSG"))?),
-        (String::from("ASMCONV.COM"), fs::read(dos_dir.join("ASMCONV.COM"))?),
-    ];
-    for &u in &DOS16_UTIL_COMS {
-        f_owned.push((u.to_owned(), fs::read(dos_dir.join(u))?));
-    }
-    emit_floppy_image(out_dir, "wincmd-dos-160k.img", FloppyGeom::F160K, b"WINCMD160K ", &f_owned, records)?;
-
     f_owned.push((
-        String::from("WINCMDMZ.EXE"),
-        read_first_built(build_dir, &["fasm/dos16/WINCMDMZ.EXE", "jwasm/dos16/WINCMDMZ.EXE"])?,
+        String::from("WINCMD32.EXE"),
+        fs::read(build_dir.join("nasm/x86_32/WINCMD32.EXE"))?,
     ));
-    emit_floppy_image(out_dir, "wincmd-dos-360k.img", FloppyGeom::F360K, b"WINCMD360K ", &f_owned, records)?;
-
-    for &(fat_name, src_name) in &[
-        ("WINCMD.PIF", "WINCMD.PIF"),
-        ("WINCMD16.EXE", "WINCMD16.EXE"),
-        ("WCMD286.EXE", "WINCMD286.EXE"),
-    ] {
-        f_owned.push((fat_name.to_owned(), fs::read(win16_dir.join(src_name))?));
-    }
-    emit_floppy_image(out_dir, "wincmd-dos-win16-720k.img", FloppyGeom::F720K, b"WINCMD720K ", &f_owned, records)?;
-
-    f_owned.push((String::from("WINCMD32.EXE"), fs::read(x32_dir.join("WINCMD32.EXE"))?));
     f_owned.push((
         String::from("WINCMD64.EXE"),
         fs::read(build_dir.join("nasm/x86_64/WINCMD64.EXE"))?,
@@ -310,13 +277,111 @@ fn master_floppies(
     }
     f_owned.push((
         String::from("WCMDARM7.EXE"),
-        read_first_built(build_dir, &["fasmarm/arm32/WINCMD_ARM32.EXE", "llvm/arm32/WINCMD_ARM32.EXE"])?,
+        read_first_built(
+            build_dir,
+            &[
+                "fasmarm/arm32/WINCMD_ARM32.EXE",
+                "llvm/arm32/WINCMD_ARM32.EXE",
+            ],
+        )?,
     ));
     f_owned.push((
         String::from("WCMDA64.EXE"),
-        read_first_built(build_dir, &["fasmarm/arm64/WINCMD_ARM64.EXE", "llvm/arm64/WINCMD_ARM64.EXE"])?,
+        read_first_built(
+            build_dir,
+            &[
+                "fasmarm/arm64/WINCMD_ARM64.EXE",
+                "llvm/arm64/WINCMD_ARM64.EXE",
+            ],
+        )?,
     ));
-    emit_floppy_image(out_dir, "wincmd-full-1440k.img", FloppyGeom::F1440K, b"WINCMD1440K", &f_owned, records)
+    Ok(())
+}
+
+fn master_floppies(
+    build_dir: &Path,
+    out_dir: &Path,
+    records: &mut Vec<(String, usize, String)>,
+) -> Result<(), ToolError> {
+    let dos_dir = build_dir.join("nasm/dos16");
+    let win16_dir = build_dir.join("nasm/win16");
+
+    let mut autoexec = Vec::from(&b"@ECHO OFF"[..]);
+    autoexec.extend_from_slice(&[13, 10]);
+    autoexec.extend_from_slice(b"VER");
+    autoexec.extend_from_slice(&[13, 10]);
+    let mut f_owned: Vec<(String, Vec<u8>)> = vec![
+        (String::from("AUTOEXEC.BAT"), autoexec),
+        (
+            String::from("WINCMD.COM"),
+            fs::read(dos_dir.join("WINCMD.COM"))?,
+        ),
+        (
+            String::from("WINCMD1.COM"),
+            fs::read(dos_dir.join("WINCMD1.COM"))?,
+        ),
+        (
+            String::from("WINCMD.MSG"),
+            fs::read(dos_dir.join("WINCMD.MSG"))?,
+        ),
+        (
+            String::from("ASMCONV.COM"),
+            fs::read(dos_dir.join("ASMCONV.COM"))?,
+        ),
+    ];
+    for &u in &DOS16_UTIL_COMS {
+        f_owned.push((u.to_owned(), fs::read(dos_dir.join(u))?));
+    }
+    emit_floppy_image(
+        out_dir,
+        "wincmd-dos-160k.img",
+        FloppyGeom::F160K,
+        b"WINCMD160K ",
+        &f_owned,
+        records,
+    )?;
+
+    f_owned.push((
+        String::from("WINCMDMZ.EXE"),
+        read_first_built(
+            build_dir,
+            &["fasm/dos16/WINCMDMZ.EXE", "jwasm/dos16/WINCMDMZ.EXE"],
+        )?,
+    ));
+    emit_floppy_image(
+        out_dir,
+        "wincmd-dos-360k.img",
+        FloppyGeom::F360K,
+        b"WINCMD360K ",
+        &f_owned,
+        records,
+    )?;
+
+    for &(fat_name, src_name) in &[
+        ("WINCMD.PIF", "WINCMD.PIF"),
+        ("WINCMD16.EXE", "WINCMD16.EXE"),
+        ("WCMD286.EXE", "WINCMD286.EXE"),
+    ] {
+        f_owned.push((fat_name.to_owned(), fs::read(win16_dir.join(src_name))?));
+    }
+    emit_floppy_image(
+        out_dir,
+        "wincmd-dos-win16-720k.img",
+        FloppyGeom::F720K,
+        b"WINCMD720K ",
+        &f_owned,
+        records,
+    )?;
+
+    append_full_pe_shells(build_dir, &mut f_owned)?;
+    emit_floppy_image(
+        out_dir,
+        "wincmd-full-1440k.img",
+        FloppyGeom::F1440K,
+        b"WINCMD1440K",
+        &f_owned,
+        records,
+    )
 }
 
 fn stage_dos_win16_zip(
@@ -364,10 +429,22 @@ fn master_zips_and_iso(
     records: &mut Vec<(String, usize, String)>,
 ) -> Result<(), ToolError> {
     let mut iso_owned: Vec<(String, Vec<u8>)> = vec![
-        (String::from("README.MD"), fs::read(repo_root.join("README.md"))?),
-        (String::from("BUILD.BAT"), fs::read(repo_root.join("BUILD.BAT"))?),
-        (String::from("BUILD.CMD"), fs::read(repo_root.join("BUILD.CMD"))?),
-        (String::from("MAKE.BAT"), fs::read(repo_root.join("make.bat"))?),
+        (
+            String::from("README.MD"),
+            fs::read(repo_root.join("README.md"))?,
+        ),
+        (
+            String::from("BUILD.BAT"),
+            fs::read(repo_root.join("BUILD.BAT"))?,
+        ),
+        (
+            String::from("BUILD.CMD"),
+            fs::read(repo_root.join("BUILD.CMD"))?,
+        ),
+        (
+            String::from("MAKE.BAT"),
+            fs::read(repo_root.join("make.bat"))?,
+        ),
     ];
     stage_dos_win16_zip(build_dir, out_dir, &mut iso_owned, records)?;
 

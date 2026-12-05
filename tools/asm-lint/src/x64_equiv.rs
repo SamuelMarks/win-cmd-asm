@@ -486,7 +486,10 @@ mod tests {
         // Instruction count mismatch
         assert!(verify_x64_stream_equiv("t", "a", &[0x90, 0xC3], "b", &[0xC3]).is_err());
         // Instruction kind mismatch & byte mismatch
-        assert!(verify_x64_stream_equiv("t", "a", &[0xEB, 0x00, 0xC3], "b", &[0x66, 0x90, 0xC3]).is_err());
+        assert!(
+            verify_x64_stream_equiv("t", "a", &[0xEB, 0x00, 0xC3], "b", &[0x66, 0x90, 0xC3])
+                .is_err()
+        );
         assert!(verify_x64_stream_equiv("t", "a", &[0x90, 0xC3], "b", &[0xCC, 0xC3]).is_err());
 
         // Rich stream covering prefixes, REX, 0F (Jcc, SYSCALL, BT imm8), LOOP/JRCXZ, CALL, JMP,
@@ -526,27 +529,99 @@ mod tests {
     #[test]
     fn x64_mod11_cdqe_and_sib_equivalence_rules() -> Result<(), ToolError> {
         // 0x66 mod=11 swap, cdqe <-> movsxd (both directions), REX mod=11 swap
-        verify_x64_stream_equiv("w16_mod11", "n", &[0x66, 0x89, 0xD8, 0xC3], "j", &[0x66, 0x8B, 0xC3, 0xC3])?;
-        verify_x64_stream_equiv("cdqe_a", "n", &[0x48, 0x98, 0xC3], "j", &[0x48, 0x63, 0xC0, 0xC3])?;
-        verify_x64_stream_equiv("cdqe_b", "n", &[0x48, 0x63, 0xC0, 0xC3], "j", &[0x48, 0x98, 0xC3])?;
-        verify_x64_stream_equiv("rex_mod11", "n", &[0x4C, 0x89, 0xC3, 0xC3], "j", &[0x49, 0x8B, 0xD8, 0xC3])?;
+        verify_x64_stream_equiv(
+            "w16_mod11",
+            "n",
+            &[0x66, 0x89, 0xD8, 0xC3],
+            "j",
+            &[0x66, 0x8B, 0xC3, 0xC3],
+        )?;
+        verify_x64_stream_equiv(
+            "cdqe_a",
+            "n",
+            &[0x48, 0x98, 0xC3],
+            "j",
+            &[0x48, 0x63, 0xC0, 0xC3],
+        )?;
+        verify_x64_stream_equiv(
+            "cdqe_b",
+            "n",
+            &[0x48, 0x63, 0xC0, 0xC3],
+            "j",
+            &[0x48, 0x98, 0xC3],
+        )?;
+        verify_x64_stream_equiv(
+            "rex_mod11",
+            "n",
+            &[0x4C, 0x89, 0xC3, 0xC3],
+            "j",
+            &[0x49, 0x8B, 0xD8, 0xC3],
+        )?;
 
         // Scale-1 SIB index/base swap (with REX and without REX) and rbp disp8=0 asymmetric encoding
-        verify_x64_stream_equiv("sib_no_rex", "n", &[0x8D, 0x04, 0x18, 0xC3], "j", &[0x8D, 0x04, 0x03, 0xC3])?;
-        verify_x64_stream_equiv("sib_rex", "n", &[0x48, 0x8D, 0x04, 0x18, 0xC3], "j", &[0x48, 0x8D, 0x04, 0x03, 0xC3])?;
-        verify_x64_stream_equiv("sib_0f", "n", &[0x0F, 0xAF, 0x04, 0x18, 0xC3], "j", &[0x0F, 0xAF, 0x04, 0x03, 0xC3])?;
-        verify_x64_stream_equiv("rbp_sh_lg", "n", &[0x8D, 0x04, 0x28, 0xC3], "j", &[0x8D, 0x44, 0x05, 0x00, 0xC3])?;
-        verify_x64_stream_equiv("rbp_lg_sh", "n", &[0x8D, 0x44, 0x05, 0x00, 0xC3], "j", &[0x8D, 0x04, 0x28, 0xC3])?;
+        verify_x64_stream_equiv(
+            "sib_no_rex",
+            "n",
+            &[0x8D, 0x04, 0x18, 0xC3],
+            "j",
+            &[0x8D, 0x04, 0x03, 0xC3],
+        )?;
+        verify_x64_stream_equiv(
+            "sib_rex",
+            "n",
+            &[0x48, 0x8D, 0x04, 0x18, 0xC3],
+            "j",
+            &[0x48, 0x8D, 0x04, 0x03, 0xC3],
+        )?;
+        verify_x64_stream_equiv(
+            "sib_0f",
+            "n",
+            &[0x0F, 0xAF, 0x04, 0x18, 0xC3],
+            "j",
+            &[0x0F, 0xAF, 0x04, 0x03, 0xC3],
+        )?;
+        verify_x64_stream_equiv(
+            "rbp_sh_lg",
+            "n",
+            &[0x8D, 0x04, 0x28, 0xC3],
+            "j",
+            &[0x8D, 0x44, 0x05, 0x00, 0xC3],
+        )?;
+        verify_x64_stream_equiv(
+            "rbp_lg_sh",
+            "n",
+            &[0x8D, 0x44, 0x05, 0x00, 0xC3],
+            "j",
+            &[0x8D, 0x04, 0x28, 0xC3],
+        )?;
 
         // Negative SIB equivalence cases: REX.W mismatch, scale!=1, idx==4, unswapped regs, disp32 len diff
         assert!(!is_equiv_x64_sib_scale1(&[0x90], &[0x90]));
-        assert!(!is_equiv_x64_sib_scale1(&[0x48, 0x8D, 0x04, 0x18], &[0x8D, 0x04, 0x03]));
+        assert!(!is_equiv_x64_sib_scale1(
+            &[0x48, 0x8D, 0x04, 0x18],
+            &[0x8D, 0x04, 0x03]
+        ));
         assert!(!is_equiv_x64_sib_scale1(&[0x48, 0x90], &[0x48, 0x90]));
-        assert!(!is_equiv_x64_sib_scale1(&[0x0F, 0x05, 0x90], &[0x0F, 0x0B, 0x90]));
-        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x20], &[0x8D, 0x04, 0x03])); // idx == 4
-        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x18], &[0x8D, 0x04, 0x58])); // s2 scale == 2
-        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x18], &[0x8D, 0x04, 0x11])); // regs not swapped
-        assert!(!is_equiv_x64_sib_scale1(&[0x8D, 0x04, 0x28], &[0x8D, 0x84, 0x05, 0, 0, 0, 0]));
+        assert!(!is_equiv_x64_sib_scale1(
+            &[0x0F, 0x05, 0x90],
+            &[0x0F, 0x0B, 0x90]
+        ));
+        assert!(!is_equiv_x64_sib_scale1(
+            &[0x8D, 0x04, 0x20],
+            &[0x8D, 0x04, 0x03]
+        )); // idx == 4
+        assert!(!is_equiv_x64_sib_scale1(
+            &[0x8D, 0x04, 0x18],
+            &[0x8D, 0x04, 0x58]
+        )); // s2 scale == 2
+        assert!(!is_equiv_x64_sib_scale1(
+            &[0x8D, 0x04, 0x18],
+            &[0x8D, 0x04, 0x11]
+        )); // regs not swapped
+        assert!(!is_equiv_x64_sib_scale1(
+            &[0x8D, 0x04, 0x28],
+            &[0x8D, 0x84, 0x05, 0, 0, 0, 0]
+        ));
         Ok(())
     }
 }

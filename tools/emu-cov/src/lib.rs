@@ -677,7 +677,10 @@ impl DosVm {
     pub fn step(&mut self) -> Result<(), ToolError> {
         let start_cs = self.sregs[Self::CS];
         let start_ip = self.ip;
-        if self.pmode.is_some() && start_cs == Win16State::THUNK_CS_SEL && self.handle_win16_thunk(start_ip)? {
+        if self.pmode.is_some()
+            && start_cs == Win16State::THUNK_CS_SEL
+            && self.handle_win16_thunk(start_ip)?
+        {
             return Ok(());
         }
         if start_cs == Self::ROM_SEG {

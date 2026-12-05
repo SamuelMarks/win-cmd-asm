@@ -49,9 +49,15 @@ fn built_toolchains() -> Vec<&'static str> {
     let root = repo_root();
     let tcs: Vec<&'static str> = ["nasm", "fasm", "jwasm"]
         .into_iter()
-        .filter(|tc| root.join(format!("build/{tc}/x86_32/WINCMD32.EXE")).is_file())
+        .filter(|tc| {
+            root.join(format!("build/{tc}/x86_32/WINCMD32.EXE"))
+                .is_file()
+        })
         .collect();
-    assert!(!tcs.is_empty(), "at least one IA-32 toolchain must be built");
+    assert!(
+        !tcs.is_empty(),
+        "at least one IA-32 toolchain must be built"
+    );
     tcs
 }
 

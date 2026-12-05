@@ -724,9 +724,7 @@ impl WinProcState {
             "GetTickCount" => Ok(0x1234_5678),
             "GetVersion" => {
                 let v = if self.is_win9x {
-                    0xC000_0000
-                        | ((self.os_version.1 & 0xFF) << 8)
-                        | (self.os_version.0 & 0xFF)
+                    0xC000_0000 | ((self.os_version.1 & 0xFF) << 8) | (self.os_version.0 & 0xFF)
                 } else {
                     (self.os_version.0 & 0xFF)
                         | ((self.os_version.1 & 0xFF) << 8)
@@ -2332,10 +2330,10 @@ impl WinProcState {
                 let raw = mem.read_cstr(arg(0, mem)?)?;
                 let cap = usize::try_from(arg(1, mem)?).unwrap_or(0);
                 let dst = arg(2, mem)?;
-                let (disp, _) =
-                    self.shared
-                        .borrow()
-                        .normalize_key(&raw, self.is_wince, &self.cwd);
+                let (disp, _) = self
+                    .shared
+                    .borrow()
+                    .normalize_key(&raw, self.is_wince, &self.cwd);
                 let b = disp.as_bytes();
                 let len64 = u64::try_from(b.len()).unwrap_or(0);
                 if dst != 0 && cap > b.len() {
@@ -2514,17 +2512,17 @@ impl WinProcState {
                 chunk
             }
             Some(WinHandle::File { key, pos, .. }) => {
-                let chunk = self
-                    .shared
-                    .borrow()
-                    .nodes
-                    .get(key.as_str())
-                    .map_or_else(Vec::new, |node| {
-                        let b = node.data.borrow();
-                        let p = usize::try_from(*pos).unwrap_or(b.len()).min(b.len());
-                        let n = b.len().saturating_sub(p).min(cap);
-                        b[p..p + n].to_vec()
-                    });
+                let chunk =
+                    self.shared
+                        .borrow()
+                        .nodes
+                        .get(key.as_str())
+                        .map_or_else(Vec::new, |node| {
+                            let b = node.data.borrow();
+                            let p = usize::try_from(*pos).unwrap_or(b.len()).min(b.len());
+                            let n = b.len().saturating_sub(p).min(cap);
+                            b[p..p + n].to_vec()
+                        });
                 *pos = pos.saturating_add(u64::try_from(chunk.len()).unwrap_or(0));
                 chunk
             }

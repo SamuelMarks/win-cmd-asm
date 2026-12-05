@@ -55,13 +55,7 @@ pub trait DialectBackend: Sync {
     fn emit_const(&self, out: &mut String, name: &str, expr: &Expr);
 
     /// Emits a `@struc NAME, EXPECTED_BYTES` record definition with size assertion.
-    fn emit_struc(
-        &self,
-        out: &mut String,
-        name: &str,
-        expected_size: usize,
-        fields: &[StrucField],
-    );
+    fn emit_struc(&self, out: &mut String, name: &str, expected_size: usize, fields: &[StrucField]);
 
     /// Emits initialized `@data` items.
     fn emit_data(
@@ -342,8 +336,7 @@ impl DialectBackend for FasmBackend {
             && fasm_mode != FasmPeMode::Coff64)
             || (module.format == BinaryFormat::Coff32 && fasm_mode == FasmPeMode::DirectPe32);
         let skip_public = is_direct_pe
-            || (module.format == BinaryFormat::Coff32
-                && module.safeseh.as_deref() == Some(symbol));
+            || (module.format == BinaryFormat::Coff32 && module.safeseh.as_deref() == Some(symbol));
         if !skip_public {
             let _ = writeln!(out, "public {symbol}");
         }
@@ -601,13 +594,7 @@ impl DialectBackend for JwasmBackend {
             return;
         }
         emit_common_instruction(
-            self,
-            out,
-            module.cpu,
-            proc_name,
-            mnemonic,
-            operands,
-            arm_pseudo,
+            self, out, module.cpu, proc_name, mnemonic, operands, arm_pseudo,
         );
     }
 
@@ -1118,10 +1105,8 @@ fn emit_common_instruction(
         return;
     }
 
-    if matches!(
-        cpu,
-        Some(CpuIsa::ArmV4 | CpuIsa::ArmV7 | CpuIsa::Arm64)
-    ) && let Some(pseudo) = arm_pseudo
+    if matches!(cpu, Some(CpuIsa::ArmV4 | CpuIsa::ArmV7 | CpuIsa::Arm64))
+        && let Some(pseudo) = arm_pseudo
     {
         emit_arm_pseudo_op(backend, out, cpu, proc_name, pseudo);
         return;
@@ -1415,7 +1400,8 @@ mod tests {
     use crate::parser::{parse_canonical, parse_expr, parse_operand};
 
     #[test]
-    fn backends_render_operands_and_arm_pseudos_across_all_targets() -> Result<(), wincmd_diag::ToolError> {
+    fn backends_render_operands_and_arm_pseudos_across_all_targets()
+    -> Result<(), wincmd_diag::ToolError> {
         let src = "@cpu arm64\n@format arm64_pe\n@include \"inc/hdr.inc\"\n@global p\n@extern __imp_ExitProcess, qword\n@struc AllWidths, 15\n@field fb, byte, 1\n@field fw, word, 1\n@field fd, dword, 1\n@field fq, qword, 1\n@endstruc\n@section text\ntop_lbl:\n@align 8\n@proc p\n    pac_prolog\n    bti_c\n    adr_sym x0, g_val\n    mov_imm32 w1, 0x12345678\n    uxtw x0, w1\n    uxtw X2, w3\n    uxtw w4, w5\n    ldr x0, [x1, #8]\n    ldr_sym32 w0, g_val\n    str_sym32 w0, x9, g_val\n    call_iat __imp_ExitProcess\n    pac_epilog\n    ret\n@endproc\n@section rdata\n@data dq g_ro, 1\n@section data\n@data dd g_val, 0\n@section bss\n@res byte g_byte, 4\n@res word g_half, 2\n@res qword g_quad, 1\n";
         let m = parse_canonical("pseudo.asm", src)?;
         for t in [
@@ -1431,12 +1417,20 @@ mod tests {
 
         let g16_src = "@cpu 8086\n@format com\n@global g16_sym\n@align 4\nret\n";
         let x16 = parse_canonical("g16.asm", g16_src)?;
-        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+        for t in [
+            TargetAssembler::Nasm,
+            TargetAssembler::Fasm,
+            TargetAssembler::Jwasm,
+        ] {
             assert!(crate::lower::lower_module(&x16, t).is_ok());
         }
         let e64_src = "@extern ext_q, qword\n@extern ext_fn, proc\n@struc W64, 10\n@field fw, word, 1\n@field fq, qword, 1\n@endstruc\n";
         let x64_inc = parse_canonical("e64.inc", e64_src)?;
-        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+        for t in [
+            TargetAssembler::Nasm,
+            TargetAssembler::Fasm,
+            TargetAssembler::Jwasm,
+        ] {
             assert!(crate::lower::lower_module(&x64_inc, t).is_ok());
         }
         let fasm_ext = crate::lower::lower_module(&x64_inc, TargetAssembler::Fasm)?;

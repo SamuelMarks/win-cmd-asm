@@ -1021,8 +1021,7 @@ impl DosVm {
                     },
                 );
             }
-            pm.next_global_sel =
-                base_sel + u16::try_from(tiles).unwrap_or(1) * Win16State::AHINCR;
+            pm.next_global_sel = base_sel + u16::try_from(tiles).unwrap_or(1) * Win16State::AHINCR;
             pm.next_global_lin = (base_lin + dw_bytes + 0x0FFF) & !0x0FFF;
             self.regs[0] = base_sel;
         } else {

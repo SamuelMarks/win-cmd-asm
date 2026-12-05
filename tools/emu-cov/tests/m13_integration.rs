@@ -114,7 +114,10 @@ fn m13_x86_pe_vm_executes_all_ia32_and_x64_assemblers_pipes_vm86_and_mt_robocopy
         let pe = fs::read(p)?;
         verify_single_x86_shell(rel, &pe, &hn_com)?;
     }
-    assert!(tested_pe >= 2, "at least IA-32 and x86-64 builds must exist");
+    assert!(
+        tested_pe >= 2,
+        "at least IA-32 and x86-64 builds must exist"
+    );
 
     // 2. Verify Win64 16-byte RSP hardware alignment check catches misaligned stack at API boundary.
     {

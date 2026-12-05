@@ -37,7 +37,7 @@ fuzz:
 	@TOOLCHAIN="$(TOOLCHAIN)" TARGET="$(TARGET)" BUILD_DIR="$(BUILD_DIR)" DIST_DIR="$(DIST_DIR)" bash ./scripts/build-all.sh fuzz
 
 coverage: all
-	@cargo llvm-cov --workspace --summary-only --fail-under-lines 100 --fail-under-functions 100 -- --skip wine_or_native --skip self_host --skip live_win
+	@cargo llvm-cov --workspace --summary-only --show-missing-lines --fail-under-lines 100 --fail-under-functions 100 -- --skip wine_or_native --skip self_host --skip live_win
 
 bento-dos:
 	@sh ./ci/run_dos_qemu_matrix.sh --os "$(DOS_OS)" --toolchain "$(DOS_TOOLCHAINS)" --bento-dir "$(BENTO_DIR)" --build-dir "$(BUILD_DIR)"

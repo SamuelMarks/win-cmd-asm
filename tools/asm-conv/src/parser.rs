@@ -681,9 +681,7 @@ fn scan_special_expr_atom(chars: &[char], i: usize) -> Option<(ExprAtom, usize)>
         && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_')
     {
         let prev_is_ident = i > 0
-            && (chars[i - 1].is_ascii_alphanumeric()
-                || chars[i - 1] == '_'
-                || chars[i - 1] == '$');
+            && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_' || chars[i - 1] == '$');
         if prev_is_ident {
             return Some((ExprAtom::MemberDot, i + 1));
         }
@@ -691,10 +689,7 @@ fn scan_special_expr_atom(chars: &[char], i: usize) -> Option<(ExprAtom, usize)>
         while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
             j += 1;
         }
-        return Some((
-            ExprAtom::LocalLabel(chars[(i + 1)..j].iter().collect()),
-            j,
-        ));
+        return Some((ExprAtom::LocalLabel(chars[(i + 1)..j].iter().collect()), j));
     }
 
     if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '$' {
@@ -812,10 +807,12 @@ pub fn classify_arm_pseudo(
     }
     let m = mnemonic.to_ascii_lowercase();
     match (m.as_str(), operands) {
-        ("uxtw", [rd, rn]) if matches!(cpu, Some(CpuIsa::Arm64) | None) => Some(ArmPseudoOp::Uxtw {
-            rd: rd.trim().to_owned(),
-            rn: rn.trim().to_owned(),
-        }),
+        ("uxtw", [rd, rn]) if matches!(cpu, Some(CpuIsa::Arm64) | None) => {
+            Some(ArmPseudoOp::Uxtw {
+                rd: rd.trim().to_owned(),
+                rn: rn.trim().to_owned(),
+            })
+        }
         ("adr_sym", [rd, sym]) => Some(ArmPseudoOp::AdrSym {
             rd: rd.trim().to_owned(),
             sym: parse_expr(sym.trim()),
@@ -977,10 +974,7 @@ mod tests {
 
     #[test]
     fn parses_all_operand_mem_and_expr_variants() {
-        assert!(matches!(
-            parse_operand("addr(szHello)"),
-            Operand::AddrOf(_)
-        ));
+        assert!(matches!(parse_operand("addr(szHello)"), Operand::AddrOf(_)));
         assert!(matches!(
             parse_operand("short .done"),
             Operand::ShortTarget(_)
@@ -1045,14 +1039,21 @@ mod tests {
             split_first_comma(r#""a,b", (c, d)"#),
             Some((r#""a,b""#, r" (c, d)"))
         );
-        assert_eq!(split_first_comma("[a, (b, {c, d})], tail"), Some(("[a, (b, {c, d})]", " tail")));
+        assert_eq!(
+            split_first_comma("[a, (b, {c, d})], tail"),
+            Some(("[a, (b, {c, d})]", " tail"))
+        );
         assert_eq!(split_first_comma("no_comma_here"), None);
     }
 
     #[test]
     fn classifies_arm_pseudo_variants() {
         assert_eq!(
-            classify_arm_pseudo(Some(CpuIsa::X86_8086), "adr_sym", &["ax".into(), "x".into()]),
+            classify_arm_pseudo(
+                Some(CpuIsa::X86_8086),
+                "adr_sym",
+                &["ax".into(), "x".into()]
+            ),
             None
         );
         assert!(matches!(
@@ -1064,11 +1065,19 @@ mod tests {
             Some(ArmPseudoOp::AdrSym { .. })
         ));
         assert!(matches!(
-            classify_arm_pseudo(Some(CpuIsa::ArmV4), "mov_imm32", &["r1".into(), "#0x1234".into()]),
+            classify_arm_pseudo(
+                Some(CpuIsa::ArmV4),
+                "mov_imm32",
+                &["r1".into(), "#0x1234".into()]
+            ),
             Some(ArmPseudoOp::MovImm32 { .. })
         ));
         assert!(matches!(
-            classify_arm_pseudo(Some(CpuIsa::ArmV7), "ldr_sym32", &["r0".into(), "g_x".into()]),
+            classify_arm_pseudo(
+                Some(CpuIsa::ArmV7),
+                "ldr_sym32",
+                &["r0".into(), "g_x".into()]
+            ),
             Some(ArmPseudoOp::LdrSym32 { .. })
         ));
         assert!(matches!(
@@ -1080,7 +1089,11 @@ mod tests {
             Some(ArmPseudoOp::StrSym32 { .. })
         ));
         assert!(matches!(
-            classify_arm_pseudo(Some(CpuIsa::Arm64), "call_iat", &["__imp_ExitProcess".into()]),
+            classify_arm_pseudo(
+                Some(CpuIsa::Arm64),
+                "call_iat",
+                &["__imp_ExitProcess".into()]
+            ),
             Some(ArmPseudoOp::CallIat { .. })
         ));
         assert_eq!(
@@ -1154,7 +1167,10 @@ ret",
             "bad label:",
             "@align not_a_num",
         ] {
-            assert!(parse_canonical("bad.asm", bad).is_err(), "expected error for: {bad}");
+            assert!(
+                parse_canonical("bad.asm", bad).is_err(),
+                "expected error for: {bad}"
+            );
         }
 
         let adj = parse_canonical(

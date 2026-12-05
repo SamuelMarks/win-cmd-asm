@@ -78,9 +78,8 @@ fn m10_pe32_headers_security_pdata_and_zero_crt_imports() -> Result<(), ToolErro
             "WINCMD_ARMV4.EXE size {} exceeds 128 KiB budget",
             v4.len()
         );
-        let lfa4 =
-            usize::try_from(u32::from_le_bytes([v4[0x3C], v4[0x3D], v4[0x3E], v4[0x3F]]))
-                .unwrap_or(0);
+        let lfa4 = usize::try_from(u32::from_le_bytes([v4[0x3C], v4[0x3D], v4[0x3E], v4[0x3F]]))
+            .unwrap_or(0);
         assert_eq!(&v4[lfa4..lfa4 + 4], &[b'P', b'E', 0, 0]);
         let mach4 = u16::from_le_bytes([v4[lfa4 + 4], v4[lfa4 + 5]]);
         assert_eq!(
@@ -439,7 +438,10 @@ fn build_vm86_test_payloads() -> (Vec<u8>, Vec<u8>) {
 fn m10_vm8086_executes_real_16bit_com_and_mz_exe_on_armv4_and_armv7() -> Result<(), ToolError> {
     let (com_prog, mz_exe) = build_vm86_test_payloads();
 
-    if repo_root()?.join("build/fasmarm/arm32/WINCMD_ARMV4.EXE").is_file() {
+    if repo_root()?
+        .join("build/fasmarm/arm32/WINCMD_ARMV4.EXE")
+        .is_file()
+    {
         let pe = load_arm_bin("build/fasmarm/arm32/WINCMD_ARMV4.EXE")?;
         let env = Rc::new(RefCell::new(SharedWinEnv::new(true)));
         let com_p = format!("{BS}Temp{BS}HELLO16.COM");

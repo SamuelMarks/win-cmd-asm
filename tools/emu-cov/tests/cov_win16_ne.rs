@@ -83,7 +83,11 @@ fn build_synth_ne(
     }
 
     let c_len = u16::try_from(code.len().max(1)).unwrap_or(1);
-    let c_flags: u16 = if code_relocs.is_empty() { 0x0000 } else { 0x0100 };
+    let c_flags: u16 = if code_relocs.is_empty() {
+        0x0000
+    } else {
+        0x0100
+    };
     img[segtab_pos..segtab_pos + 2].copy_from_slice(&2_u16.to_le_bytes()); // sec_off = 2 (0x0400)
     img[segtab_pos + 2..segtab_pos + 4].copy_from_slice(&c_len.to_le_bytes());
     img[segtab_pos + 4..segtab_pos + 6].copy_from_slice(&c_flags.to_le_bytes());
@@ -149,19 +153,26 @@ fn ne_loader_relocs_ldt_gp_faults_and_callback_errors() -> Result<(), ToolError>
     c_rel[16..18].copy_from_slice(&18_u16.to_le_bytes()); // chain 16 -> 18
     c_rel[18..20].copy_from_slice(&0xFFFF_u16.to_le_bytes());
     let relocs = [
-        [2, 0, 16, 0, 1, 0, 0, 0], // addr_type=2, internal seg 1, chained 16->18!
+        [2, 0, 16, 0, 1, 0, 0, 0],   // addr_type=2, internal seg 1, chained 16->18!
         [2, 1, 20, 0, 1, 0, 114, 0], // KERNEL.114 (__AHINCR, val_sel=0) with addr_type=2!
-        [3, 1, 22, 0, 1, 0, 95, 0], // KERNEL.95 (LoadLibrary), addr_type=3
+        [3, 1, 22, 0, 1, 0, 95, 0],  // KERNEL.95 (LoadLibrary), addr_type=3
         [5, 1, 26, 0, 1, 0, 107, 0], // KERNEL.107 (SetErrorMode), addr_type=5
         [99, 1, 28, 0, 2, 0, 107, 0], // USER.107 (DefWindowProc), addr_type=99
         [5, 1, 28, 0, 2, 0, 109, 0], // USER.109 (PeekMessage)
         [5, 1, 28, 0, 2, 0, 173, 0], // USER.173 (LoadCursor)
         [5, 1, 28, 0, 2, 0, 176, 0], // USER.176 (LoadIcon)
-        [5, 1, 28, 0, 3, 0, 87, 0], // GDI.87 (GetStockObject)
-        [5, 1, 28, 0, 3, 0, 91, 0], // GDI.91 (GetTextMetrics)
-        [5, 2, 28, 0, 1, 0, 1, 0], // reloc_type=2 -> continue!
+        [5, 1, 28, 0, 3, 0, 87, 0],  // GDI.87 (GetStockObject)
+        [5, 1, 28, 0, 3, 0, 91, 0],  // GDI.91 (GetTextMetrics)
+        [5, 2, 28, 0, 1, 0, 1, 0],   // reloc_type=2 -> continue!
     ];
-    let mut img_rel = build_synth_ne(&c_rel, &[], &["KERNEL", "USER", "GDI"], &relocs, (2, 0x1000), None);
+    let mut img_rel = build_synth_ne(
+        &c_rel,
+        &[],
+        &["KERNEL", "USER", "GDI"],
+        &relocs,
+        (2, 0x1000),
+        None,
+    );
     vm.load_ne(&img_rel, Win16Era::Win310, "")?;
     let _ = vm.run(16)?;
 
@@ -173,31 +184,53 @@ fn ne_loader_relocs_ldt_gp_faults_and_callback_errors() -> Result<(), ToolError>
 
     // Unresolved ordinal imports in KERNEL, USER, GDI, and UNKNOWN module
     for (mod_idx, ord) in [(1_u8, 9999_u16), (2, 9999), (3, 9999), (4, 1)] {
-        let bad_r = [[3, 1, 8, 0, mod_idx, 0, ord.to_le_bytes()[0], ord.to_le_bytes()[1]]];
-        let bad_img = build_synth_ne(&[0_u8; 16], &[], &["KERNEL", "USER", "GDI", "BOGUS"], &bad_r, (2, 0x800), None);
+        let bad_r = [[
+            3,
+            1,
+            8,
+            0,
+            mod_idx,
+            0,
+            ord.to_le_bytes()[0],
+            ord.to_le_bytes()[1],
+        ]];
+        let bad_img = build_synth_ne(
+            &[0_u8; 16],
+            &[],
+            &["KERNEL", "USER", "GDI", "BOGUS"],
+            &bad_r,
+            (2, 0x800),
+            None,
+        );
         assert!(vm.load_ne(&bad_img, Win16Era::Win310, "").is_err());
     }
+    verify_ldt_gp_and_callback_traps(&mut vm)
+}
 
-    // LDT #GP fault matrix:
-    // 1) ES=0 allowed, then ES=0xDEAD -> #GP; 2) CS=0x1017 (data) -> #GP; 3) SS=0x1007 (code) -> #GP;
-    // 4) unallocated sregs[ES]=0xDEAD read -> #GP; 5) offset > limit -> #GP; 6) write [cs:0] -> #GP
+fn verify_ldt_gp_and_callback_traps(vm: &mut DosVm) -> Result<(), ToolError> {
     for gp_code in [
-        vec![0x31_u8, 0xC0, 0x8E, 0xC0, 0xB8, 0xAD, 0xDE, 0x8E, 0xC0], // ES=0 ok, then ES=0xDEAD
-        vec![0xEA, 0x00, 0x00, 0x17, 0x10], // jmp far 0x1017:0 (non-exec data selector)
-        vec![0xB8, 0x07, 0x10, 0x8E, 0xD0], // mov ss, 0x1007 (non-writable code selector)
-        vec![0xBB, 0xFF, 0xFF, 0x8A, 0x07], // mov al, [ds:0xFFFF] (exceeds segment limit!)
-        vec![0x2E, 0xC6, 0x06, 0x00, 0x00, 0x90], // mov byte [cs:0], 0x90 (code write!)
+        vec![0x31_u8, 0xC0, 0x8E, 0xC0, 0xB8, 0xAD, 0xDE, 0x8E, 0xC0],
+        vec![0xEA, 0x00, 0x00, 0x17, 0x10],
+        vec![0xB8, 0x07, 0x10, 0x8E, 0xD0],
+        vec![0xBB, 0xFF, 0xFF, 0x8A, 0x07],
+        vec![0x2E, 0xC6, 0x06, 0x00, 0x00, 0x90],
     ] {
         let gp_img = build_synth_ne(&gp_code, &[0_u8; 32], &[], &[], (2, 0x0400), None);
         vm.load_ne(&gp_img, Win16Era::Win310, "")?;
         assert!(vm.run(16).is_err());
     }
-    let unalloc_img = build_synth_ne(&[0x26, 0x8A, 0x06, 0x00, 0x00], &[0_u8; 32], &[], &[], (2, 0x0400), None);
+    let unalloc_img = build_synth_ne(
+        &[0x26, 0x8A, 0x06, 0x00, 0x00],
+        &[0_u8; 32],
+        &[],
+        &[],
+        (2, 0x0400),
+        None,
+    );
     vm.load_ne(&unalloc_img, Win16Era::Win310, "")?;
     vm.sregs[DosVm::ES] = 0xDEAD;
     assert!(vm.run(16).is_err());
 
-    // Callback error paths: empty callback_stack jump to CALLBACK_RET_IP, and WndProc SP mismatch!
     let mut cb_empty = vec![0xEA_u8];
     cb_empty.extend_from_slice(&Win16State::CALLBACK_RET_IP.to_le_bytes());
     cb_empty.extend_from_slice(&Win16State::THUNK_CS_SEL.to_le_bytes());
@@ -205,10 +238,9 @@ fn ne_loader_relocs_ldt_gp_faults_and_callback_errors() -> Result<(), ToolError>
     vm.load_ne(&cb_img1, Win16Era::Win310, "")?;
     assert!(vm.run(16).is_err());
 
-    // RegisterClass (idx 32) pointing WndProc to offset 0x0030 where WndProc does plain `RETF` (0xCB instead of RETF 10!)
     let mut bad_wp = Vec::new();
-    emit_win16_call(&mut bad_wp, 32, &[0x1017, 0x0000]); // RegisterClass(DS:0x0000)
-    emit_win16_call(&mut bad_wp, 40, &[0x1017, 0x0020]); // DispatchMessage(DS:0x0020)
+    emit_win16_call(&mut bad_wp, 32, &[0x1017, 0x0000]);
+    emit_win16_call(&mut bad_wp, 40, &[0x1017, 0x0020]);
     bad_wp.resize(0x30, 0x90);
     bad_wp.push(0xCB);
     let mut wp_data = vec![0_u8; 64];
@@ -219,7 +251,6 @@ fn ne_loader_relocs_ldt_gp_faults_and_callback_errors() -> Result<(), ToolError>
     vm.load_ne(&cb_img2, Win16Era::Win310, "")?;
     assert!(vm.run(32).is_err());
 
-    // Invalid trap_ip (< 0x0010 and out of ALL range >= 0x0120)
     for bad_ip in [0x0004_u16, 0x0200_u16] {
         let mut bad_trap = vec![0x9A];
         bad_trap.extend_from_slice(&bad_ip.to_le_bytes());
@@ -258,6 +289,24 @@ fn emit_win16_user_gdi_suite(code: &mut Vec<u8>, ds: u16) {
     emit_win16_call(code, 64, &[0x0D01, 0, ds, 0x0280, 32]); // DragQueryFile [0]
     emit_win16_call(code, 65, &[0x0D01]); // DragFinish
     emit_win16_call(code, 25, &[0]); // PostQuitMessage
+}
+
+fn emit_win16_kernel_vfs_suite(code: &mut Vec<u8>, ds: u16) {
+    emit_win16_call(code, 12, &[ds, 0x0100, ds, 0x0200, 0x1000]);
+    emit_win16_call(code, 17, &[10, ds, 0x0000, 4]);
+    emit_win16_call(code, 16, &[10, 0, 0, 0]);
+    emit_win16_call(code, 17, &[10, ds, 0x0000, 2]);
+    emit_win16_call(code, 16, &[10, 0, 0, 0]);
+    emit_win16_call(code, 16, &[10, 0, 1, 1]);
+    emit_win16_call(code, 16, &[10, 0xFFFF, 0xFFFF, 2]);
+    emit_win16_call(code, 14, &[10, ds, 0x0220, 2]);
+    emit_win16_call(code, 14, &[99, ds, 0x0220, 2]);
+    emit_win16_call(code, 17, &[10, ds, 0x0000, 0]);
+    emit_win16_call(code, 17, &[99, ds, 0x0000, 2]);
+    emit_win16_call(code, 16, &[99, 0, 0, 0]);
+    emit_win16_call(code, 13, &[10]);
+    emit_win16_call(code, 12, &[ds, 0x0100, ds, 0x0200, 0x0200]);
+    emit_win16_call(code, 12, &[ds, 0x0100, ds, 0x0200, 0x0200]);
 }
 
 #[test]
@@ -312,33 +361,36 @@ fn win16_all_kernel_vfs_user_gdi_shell_and_wnet_apis() -> Result<(), ToolError> 
     emit_win16_call(&mut code, 21, &[ds, 0x0140, 1]); // WinExec
     emit_win16_call(&mut code, 19, &[ds, 0x0000]); // LoadLibrary
 
-    for off in [0x0000_u16, 0x0010, 0x0020, 0x0030, 0x0040, 0x0050, 0x0060, 0x0070] {
+    for off in [
+        0x0000_u16, 0x0010, 0x0020, 0x0030, 0x0040, 0x0050, 0x0060, 0x0070,
+    ] {
         emit_win16_call(&mut code, 7, &[ds, off]); // GetModuleHandle
     }
-    for (hmod, ord) in [(1_u16, 166_u16), (1, 169), (1, 207), (2, 284), (6, 512), (6, 517), (6, 518), (9, 999)] {
+    for (hmod, ord) in [
+        (1_u16, 166_u16),
+        (1, 169),
+        (1, 207),
+        (2, 284),
+        (6, 512),
+        (6, 517),
+        (6, 518),
+        (9, 999),
+    ] {
         emit_win16_call(&mut code, 9, &[hmod, 0, ord]); // GetProcAddress ordinal
     }
-    for (hmod, off) in [(2_u16, 0x0080_u16), (6, 0x0080), (6, 0x00A0), (6, 0x0170), (4, 0x00C0), (4, 0x0160), (1, 0x00E0)] {
+    for (hmod, off) in [
+        (2_u16, 0x0080_u16),
+        (6, 0x0080),
+        (6, 0x00A0),
+        (6, 0x0170),
+        (4, 0x00C0),
+        (4, 0x0160),
+        (1, 0x00E0),
+    ] {
         emit_win16_call(&mut code, 9, &[hmod, ds, off]); // GetProcAddress name
     }
 
-    // OpenFile (12), LClose (13), LRead (14), LCreat (15), LLSeek (16), LWrite (17)
-    emit_win16_call(&mut code, 12, &[ds, 0x0100, ds, 0x0200, 0x1000]); // OF_CREATE -> hfile=10
-    emit_win16_call(&mut code, 17, &[10, ds, 0x0000, 4]); // LWrite 4 bytes
-    emit_win16_call(&mut code, 16, &[10, 0, 0, 0]); // LLSeek SEEK_SET 0
-    emit_win16_call(&mut code, 17, &[10, ds, 0x0000, 2]); // LWrite 2 bytes in-place (entry.len() >= pos + count!)
-    emit_win16_call(&mut code, 16, &[10, 0, 0, 0]); // LLSeek SEEK_SET 0
-    emit_win16_call(&mut code, 16, &[10, 0, 1, 1]); // LLSeek SEEK_CUR +1
-    emit_win16_call(&mut code, 16, &[10, 0xFFFF, 0xFFFF, 2]); // LLSeek SEEK_END -1
-    emit_win16_call(&mut code, 14, &[10, ds, 0x0220, 2]); // LRead
-    emit_win16_call(&mut code, 14, &[99, ds, 0x0220, 2]); // LRead invalid handle
-    emit_win16_call(&mut code, 17, &[10, ds, 0x0000, 0]); // LWrite count=0 truncate
-    emit_win16_call(&mut code, 17, &[99, ds, 0x0000, 2]); // LWrite invalid handle
-    emit_win16_call(&mut code, 16, &[99, 0, 0, 0]); // LLSeek invalid handle
-    emit_win16_call(&mut code, 13, &[10]); // LClose
-    emit_win16_call(&mut code, 12, &[ds, 0x0100, ds, 0x0200, 0x0200]); // OF_DELETE ok -> 1
-    emit_win16_call(&mut code, 12, &[ds, 0x0100, ds, 0x0200, 0x0200]); // OF_DELETE miss -> 0xFFFF
-
+    emit_win16_kernel_vfs_suite(&mut code, ds);
     emit_win16_user_gdi_suite(&mut code, ds);
     code.extend_from_slice(&[0xB8, 0x00, 0x4C, 0xCD, 0x21]);
 

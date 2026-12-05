@@ -1353,11 +1353,7 @@ fn emit_fasmarm_pe32_rsrc_body(out: &mut String, base: &str, idx: usize) {
     );
 }
 
-fn emit_llvm_arm_pdata(
-    out: &mut String,
-    arm_procs: &[(String, u32, Vec<String>)],
-    is_v7: bool,
-) {
+fn emit_llvm_arm_pdata(out: &mut String, arm_procs: &[(String, u32, Vec<String>)], is_v7: bool) {
     let _ = writeln!(out, r#".section .pdata,"dr""#);
     let _ = writeln!(out, ".p2align 2");
     if is_v7 {
@@ -1418,9 +1414,11 @@ fn finalize_arm64_pe_sections(
         emit_llvm_arm_pdata(out, arm_procs, false);
         return;
     }
-    out.push_str("section '.pdata' data readable
+    out.push_str(
+        "section '.pdata' data readable
 data 3
-");
+",
+    );
     for (name, _, _) in arm_procs {
         let _ = writeln!(
             out,
@@ -1433,33 +1431,45 @@ data 3
             "    dw rva {sym}{LF}    dw (0x00000001 or (((({sym}__end - {sym}) / 4) and 0x3FFFF) shl 2))"
         );
     }
-    out.push_str("end data
-");
+    out.push_str(
+        "end data
+",
+    );
     emit_fasmarm_pe64_idata_and_rsrc(out, module);
 }
 
 fn emit_fasmarm_pe64_idata_and_rsrc(out: &mut String, module: &CanonicalModule) {
     let imps = collect_pe_imp_names(module);
     if !imps.is_empty() {
-        out.push_str("section '.idata' import data readable writeable
-");
-        out.push_str("    dw rva wincmd_k32_ilt, 0, 0, rva wincmd_k32_name, rva wincmd_k32_iat
-");
-        out.push_str("    dw 0, 0, 0, 0, 0
+        out.push_str(
+            "section '.idata' import data readable writeable
+",
+        );
+        out.push_str(
+            "    dw rva wincmd_k32_ilt, 0, 0, rva wincmd_k32_name, rva wincmd_k32_iat
+",
+        );
+        out.push_str(
+            "    dw 0, 0, 0, 0, 0
 wincmd_k32_ilt:
-");
+",
+        );
         for api in &imps {
             let _ = writeln!(out, "    dd rva wincmd_hn_{api}");
         }
-        out.push_str("    dd 0
+        out.push_str(
+            "    dd 0
 wincmd_k32_iat:
-");
+",
+        );
         for api in &imps {
             let _ = writeln!(out, "__imp_{api} dd rva wincmd_hn_{api}");
         }
-        out.push_str("    dd 0
+        out.push_str(
+            "    dd 0
 wincmd_k32_name db 'KERNEL32.dll', 0
-");
+",
+        );
         for api in &imps {
             let _ = writeln!(
                 out,
@@ -1936,11 +1946,107 @@ mod tests {
     use crate::lower::{lower_module, lower_module_fasm_coff64, lower_module_fasm_pe32};
     use crate::parser::parse_canonical;
 
+    fn assert_container_mismatch_and_fallback_helpers(
+        mz_no_entry: &CanonicalModule,
+        c32_bare: &CanonicalModule,
+        c64_empty: &CanonicalModule,
+        c64_frames: &CanonicalModule,
+        a64_empty: &CanonicalModule,
+    ) {
+        let mut s = String::new();
+        assert!(
+            emit_module_preamble(
+                &mut s,
+                mz_no_entry,
+                TargetAssembler::FasmArm,
+                FasmPeMode::Default
+            )
+            .is_err()
+        );
+        assert!(
+            emit_module_preamble(
+                &mut s,
+                c32_bare,
+                TargetAssembler::FasmArm,
+                FasmPeMode::Default
+            )
+            .is_err()
+        );
+        assert!(
+            emit_module_preamble(
+                &mut s,
+                c64_empty,
+                TargetAssembler::FasmArm,
+                FasmPeMode::Default
+            )
+            .is_err()
+        );
+        assert!(
+            emit_module_preamble(
+                &mut s,
+                a64_empty,
+                TargetAssembler::Nasm,
+                FasmPeMode::Default
+            )
+            .is_err()
+        );
+
+        let req_bad_arm = ProcEmitReq {
+            module: c64_frames,
+            name: "f",
+            kind: &ProcKind::Win64Frame {
+                stack_alloc: 0,
+                saved_regs: Vec::new(),
+            },
+            body: &[],
+            active_seg_base: "",
+            target: TargetAssembler::FasmArm,
+            span: &SourceSpan::new("t.asm", 1, 1),
+        };
+        assert!(emit_proc_prologue(&mut s, &req_bad_arm).is_err());
+
+        emit_coff32_load_config(
+            &mut s,
+            "seh_fn",
+            TargetAssembler::FasmArm,
+            FasmPeMode::Default,
+        );
+        emit_coff64_cfg_nop(&mut s, TargetAssembler::FasmArm);
+        emit_coff64_load_config(
+            &mut s,
+            c64_empty,
+            TargetAssembler::FasmArm,
+            FasmPeMode::Default,
+        );
+        emit_standard_section(
+            &mut s,
+            BinaryFormat::Include,
+            SectionKind::Resident,
+            TargetAssembler::Nasm,
+        );
+        close_open_section(
+            &mut s,
+            BinaryFormat::Com3Part,
+            Some(SectionKind::Text),
+            TargetAssembler::Nasm,
+        );
+        close_open_section(
+            &mut s,
+            BinaryFormat::Com3Part,
+            Some(SectionKind::Resident),
+            TargetAssembler::FasmArm,
+        );
+    }
+
     #[test]
     fn container_layouts_fallbacks_and_mismatch_guards() -> Result<(), ToolError> {
         let mz_no_entry = parse_canonical("mz0.asm", "@cpu 8086\n@format mz16\nretf\n")?;
         let mz_286 = parse_canonical("mz2.asm", "@cpu 286\n@format mz16\n@entry e16\nretf\n")?;
-        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+        for t in [
+            TargetAssembler::Nasm,
+            TargetAssembler::Fasm,
+            TargetAssembler::Jwasm,
+        ] {
             assert!(lower_module(&mz_no_entry, t).is_ok());
             assert!(lower_module(&mz_286, t).is_ok());
         }
@@ -1948,19 +2054,34 @@ mod tests {
         let c32_src = "@cpu 386\n@format coff32\n@safeseh seh_fn\n@global start32\n@extern __imp__ExitProcess@4, dword\n@section text\n@proc seh_fn\n    ret\n@endproc\n@section rdata\n@data dd d1, 1\n@section data\n@data dd d2, 2\n@section bss\n@res dword b1, 1\n";
         let c32_glob = parse_canonical("c32g.asm", c32_src)?;
         assert!(lower_module_fasm_pe32(&c32_glob)?.contains("entry start32"));
-        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+        for t in [
+            TargetAssembler::Nasm,
+            TargetAssembler::Fasm,
+            TargetAssembler::Jwasm,
+        ] {
             assert!(lower_module(&c32_glob, t).is_ok());
         }
-        let c32_bare = parse_canonical("c32b.asm", "@cpu 386\n@format coff32\n@const K = 1\n@section rdata\n@data dd d0, 0\n")?;
+        let c32_bare = parse_canonical(
+            "c32b.asm",
+            "@cpu 386\n@format coff32\n@const K = 1\n@section rdata\n@data dd d0, 0\n",
+        )?;
         assert!(lower_module_fasm_pe32(&c32_bare).is_ok());
 
         let c64_empty = parse_canonical("c64e.asm", "@cpu x64\n@format coff64\n@const K = 1\n")?;
-        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+        for t in [
+            TargetAssembler::Nasm,
+            TargetAssembler::Fasm,
+            TargetAssembler::Jwasm,
+        ] {
             assert!(lower_module(&c64_empty, t).is_ok());
         }
         let c64_src = "@cpu x64\n@format coff64\n@global f_zero\n@global f_big\n@extern __imp_ExitProcess, qword\n@section text\n@proc_frame f_zero, 0\n    @epilog_ret\n@endproc\n@proc_frame f_big, 4096, rbx\n    @epilog_ret\n@endproc\n@section bss\n@res qword q0, 1\n";
         let c64_frames = parse_canonical("c64f.asm", c64_src)?;
-        for t in [TargetAssembler::Nasm, TargetAssembler::Fasm, TargetAssembler::Jwasm] {
+        for t in [
+            TargetAssembler::Nasm,
+            TargetAssembler::Fasm,
+            TargetAssembler::Jwasm,
+        ] {
             assert!(lower_module(&c64_frames, t).is_ok());
         }
         assert!(lower_module_fasm_coff64(&c64_frames, None).is_ok());
@@ -1968,7 +2089,8 @@ mod tests {
         let v4_empty = parse_canonical("v4e.asm", "@cpu armv4\n@format armv4_pe\n")?;
         let arm4_data_src = "@cpu armv4\n@format armv4_pe\n@entry e_v4\n@extern __imp_TerminateProcess, dword\n@section data\n@data dd v4w, 1\n@section bss\n@res dword v4b, 1\n";
         let v4_data = parse_canonical("v4d.asm", arm4_data_src)?;
-        let thumb_bare_src = "@cpu armv7\n@format armv7_pe\n@global g_v7\n@extern __imp_ExitProcess, dword\n";
+        let thumb_bare_src =
+            "@cpu armv7\n@format armv7_pe\n@global g_v7\n@extern __imp_ExitProcess, dword\n";
         let v7_empty = parse_canonical("v7e.asm", thumb_bare_src)?;
         let thumb_full_src = "@cpu armv7\n@format armv7_pe\n@entry e_v7\n@section text\n@proc e_v7\n    bx lr\n@endproc\n@section rdata\n@data dd r_v7, 1\n@section data\n@data dd d_v7, 2\n@section bss\n@res dword b_v7, 1\n";
         let v7_full = parse_canonical("v7f.asm", thumb_full_src)?;
@@ -1982,38 +2104,20 @@ mod tests {
                 assert!(lower_module(m, t).is_ok());
             }
         }
-        let v4_bad_sec = parse_canonical("v4bad.asm", "@cpu armv4\n@format armv4_pe\n@section resident\n")?;
+        let v4_bad_sec = parse_canonical(
+            "v4bad.asm",
+            "@cpu armv4\n@format armv4_pe\n@section resident\n",
+        )?;
         assert!(lower_module(&v4_bad_sec, TargetAssembler::FasmArm)?.contains("'.sec'"));
         assert!(lower_module(&v4_bad_sec, TargetAssembler::LlvmMc).is_err());
 
-        // Direct container target-mismatch guards
-        let mut s = String::new();
-        assert!(emit_module_preamble(&mut s, &mz_no_entry, TargetAssembler::FasmArm, FasmPeMode::Default).is_err());
-        assert!(emit_module_preamble(&mut s, &c32_bare, TargetAssembler::FasmArm, FasmPeMode::Default).is_err());
-        assert!(emit_module_preamble(&mut s, &c64_empty, TargetAssembler::FasmArm, FasmPeMode::Default).is_err());
-        assert!(emit_module_preamble(&mut s, &a64_empty, TargetAssembler::Nasm, FasmPeMode::Default).is_err());
-
-        let req_bad_arm = ProcEmitReq {
-            module: &c64_frames,
-            name: "f",
-            kind: &ProcKind::Win64Frame {
-                stack_alloc: 0,
-                saved_regs: Vec::new(),
-            },
-            body: &[],
-            active_seg_base: "",
-            target: TargetAssembler::FasmArm,
-            span: &SourceSpan::new("t.asm", 1, 1),
-        };
-        assert!(emit_proc_prologue(&mut s, &req_bad_arm).is_err());
-
-        // Exercise fallback no-op arms on internal helpers
-        emit_coff32_load_config(&mut s, "seh_fn", TargetAssembler::FasmArm, FasmPeMode::Default);
-        emit_coff64_cfg_nop(&mut s, TargetAssembler::FasmArm);
-        emit_coff64_load_config(&mut s, &c64_empty, TargetAssembler::FasmArm, FasmPeMode::Default);
-        emit_standard_section(&mut s, BinaryFormat::Include, SectionKind::Resident, TargetAssembler::Nasm);
-        close_open_section(&mut s, BinaryFormat::Com3Part, Some(SectionKind::Text), TargetAssembler::Nasm);
-        close_open_section(&mut s, BinaryFormat::Com3Part, Some(SectionKind::Resident), TargetAssembler::FasmArm);
+        assert_container_mismatch_and_fallback_helpers(
+            &mz_no_entry,
+            &c32_bare,
+            &c64_empty,
+            &c64_frames,
+            &a64_empty,
+        );
         Ok(())
     }
 }

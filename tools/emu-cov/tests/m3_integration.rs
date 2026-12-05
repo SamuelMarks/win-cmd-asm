@@ -28,9 +28,17 @@ fn built_toolchains() -> Vec<&'static str> {
     let root = workspace_root();
     let tcs: Vec<&'static str> = ["nasm", "fasm", "jwasm"]
         .into_iter()
-        .filter(|tc| root.join("build").join(tc).join("dos16/WINCMD.COM").is_file())
+        .filter(|tc| {
+            root.join("build")
+                .join(tc)
+                .join("dos16/WINCMD.COM")
+                .is_file()
+        })
         .collect();
-    assert!(!tcs.is_empty(), "at least one DOS16 toolchain must be built");
+    assert!(
+        !tcs.is_empty(),
+        "at least one DOS16 toolchain must be built"
+    );
     tcs
 }
 

@@ -898,6 +898,104 @@ fn run_cli_inner(collected: &[String], out: &mut dyn Write) -> Result<(), ToolEr
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn make_ok_wine_probe(dir: &Path) -> Result<String, ToolError> {
+        fs::create_dir_all(dir)?;
+        let p = dir.join("mock_wine.cmd");
+        fs::write(&p, b"@EXIT /B 0\r\n")?;
+        Ok(p.to_string_lossy().into_owned())
+    }
+
+    #[cfg(not(windows))]
+    fn make_ok_wine_probe(dir: &Path) -> Result<String, ToolError> {
+        fs::create_dir_all(dir)?;
+        Ok(String::from("echo"))
+    }
+
+    #[cfg(windows)]
+    fn assert_runner_divergences_and_match(
+        suite: &CrossIsaSuite,
+        mock_dir: &Path,
+        exp_s: &str,
+        rc_s: &str,
+    ) -> Result<(), ToolError> {
+        let mk_cmd = |name: &str, body: &str| -> Result<(String, Vec<String>), ToolError> {
+            let p = mock_dir.join(name);
+            fs::write(&p, body.as_bytes())?;
+            Ok((p.to_string_lossy().into_owned(), Vec::new()))
+        };
+        let bad_rc = mk_cmd("bad_rc.cmd", "@EXIT /B 99\r\n")?;
+        assert!(verify_against_runner(1, 1, suite, Some(bad_rc)).is_err());
+        let bad_out = mk_cmd(
+            "bad_out.cmd",
+            &format!("@ECHO WRONG\r\n@EXIT /B {rc_s}\r\n"),
+        )?;
+        assert!(verify_against_runner(1, 1, suite, Some(bad_out)).is_err());
+        let bad_vfs = mk_cmd(
+            "bad_vfs.cmd",
+            &format!("@TYPE \"{exp_s}\"\r\n@EXIT /B {rc_s}\r\n"),
+        )?;
+        assert!(verify_against_runner(1, 1, suite, Some(bad_vfs)).is_err());
+        let bad_in = mk_cmd(
+            "bad_in.cmd",
+            &format!("@COPY /Y IN.TXT OUT.TXT >NUL\r\n@TYPE \"{exp_s}\"\r\n@EXIT /B {rc_s}\r\n"),
+        )?;
+        assert!(verify_against_runner(1, 1, suite, Some(bad_in)).is_err());
+        let win_ok = Some((
+            String::from("cmd.exe"),
+            vec![String::from("/d"), String::from("/c")],
+        ));
+        assert_eq!(verify_against_runner(1, 1, suite, win_ok)?, 1);
+        Ok(())
+    }
+
+    #[cfg(not(windows))]
+    fn assert_runner_divergences_and_match(
+        suite: &CrossIsaSuite,
+        _mock_dir: &Path,
+        exp_s: &str,
+        rc_s: &str,
+    ) -> Result<(), ToolError> {
+        let sh_runner = |script: &str| -> Option<(String, Vec<String>)> {
+            Some((
+                String::from("sh"),
+                vec![
+                    String::from("-c"),
+                    script.to_owned(),
+                    String::from("sh"),
+                    exp_s.to_owned(),
+                    rc_s.to_owned(),
+                ],
+            ))
+        };
+        assert!(verify_against_runner(1, 1, suite, sh_runner("exit 99")).is_err());
+        assert!(
+            verify_against_runner(1, 1, suite, sh_runner("printf WRONG && exit \"$2\"")).is_err()
+        );
+        assert!(
+            verify_against_runner(1, 1, suite, sh_runner("cat \"$1\" && exit \"$2\"")).is_err()
+        );
+        assert!(
+            verify_against_runner(
+                1,
+                1,
+                suite,
+                sh_runner("cp IN.TXT OUT.TXT && cat \"$1\" && exit \"$2\""),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            verify_against_runner(
+                1,
+                1,
+                suite,
+                sh_runner("cp IN.TXT OUT.TXT && rm IN.TXT && cat \"$1\" && exit \"$2\""),
+            )?,
+            1
+        );
+        Ok(())
+    }
+
     #[test]
     fn splitmix_and_differential_runner_work_and_detect_divergence() -> Result<(), ToolError> {
         let mut rng = SplitMix64::new(42);
@@ -929,6 +1027,24 @@ mod tests {
 
         assert!(probe_cmd_runner_with(true, "wine").is_some());
         assert!(probe_cmd_runner_with(false, "/nonexistent_wine_binary_xyz").is_none());
+        assert!(probe_cmd_runner_with(false, "rustc").is_none());
+
+        let mock_wine_dir =
+            std::env::temp_dir().join(format!("wincmd_mock_wine_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&mock_wine_dir);
+        let ok_wine_bin = make_ok_wine_probe(&mock_wine_dir)?;
+        assert_eq!(
+            probe_cmd_runner_with(false, &ok_wine_bin),
+            Some((
+                ok_wine_bin,
+                vec![
+                    String::from("cmd.exe"),
+                    String::from("/d"),
+                    String::from("/c"),
+                ],
+            ))
+        );
+        let _ = fs::remove_dir_all(&mock_wine_dir);
 
         let tmp = std::env::temp_dir().join("wincmd_diff_fuzz_cli_test");
         let _ = fs::remove_dir_all(&tmp);
@@ -942,7 +1058,17 @@ mod tests {
         let tmps = tmp.to_string_lossy().into_owned();
 
         let mut out = Vec::new();
-        let cli_hex = ["diff-fuzz", "--seed", "0x1234", "--cases", "4", "--era", "2.00", &f1s, &f2s];
+        let cli_hex = [
+            "diff-fuzz",
+            "--seed",
+            "0x1234",
+            "--cases",
+            "4",
+            "--era",
+            "2.00",
+            &f1s,
+            &f2s,
+        ];
         run_cli(cli_hex, &mut out)?;
         let cli_dec = ["diff-fuzz", "--seed", "99", "--cases", "2", &f1s, &f2s];
         run_cli(cli_dec, &mut out)?;
@@ -962,6 +1088,33 @@ mod tests {
         Ok(())
     }
 
+    fn exercise_verify_against_runner_branches(suite: &CrossIsaSuite) -> Result<(), ToolError> {
+        assert_eq!(verify_against_runner(1, 1, suite, None)?, 0);
+
+        let mut rng = SplitMix64::new(1);
+        let _ = generate_cross_isa_case(&mut rng, 0);
+        let case1 = generate_cross_isa_case(&mut rng, 1);
+        let nt_root = format!("C:{BS}");
+        let env = Rc::new(RefCell::new(SharedWinEnv::new(false)));
+        seed_pe_fuzz_vfs(&env, &nt_root, &case1);
+        let mut vm =
+            X86PeVm::from_pe_bytes(&suite.x86_64_imgs[0].1, "/C FUZZ.BAT", &[], Rc::clone(&env))?;
+        let r = vm.run_with_coverage(12_000_000, false)?;
+        let expected = collect_pe_outcome(r.exit_code, r.stdout, r.stderr, &env, &nt_root);
+
+        let mock_dir = std::env::temp_dir().join(format!("wincmd_mock_ref_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&mock_dir);
+        fs::create_dir_all(&mock_dir)?;
+        let exp_out_path = mock_dir.join("expected_stdout.txt");
+        fs::write(&exp_out_path, expected.stdout.as_bytes())?;
+        let exp_s = exp_out_path.to_string_lossy().into_owned();
+        let rc_s = expected.exit_code.to_string();
+        assert_runner_divergences_and_match(suite, &mock_dir, &exp_s, &rc_s)?;
+
+        let _ = fs::remove_dir_all(&mock_dir);
+        Ok(())
+    }
+
     #[test]
     fn cross_isa_divergence_and_reference_runner_paths() -> Result<(), ToolError> {
         let dot = Path::new(".");
@@ -972,15 +1125,29 @@ mod tests {
         let build_dir = root.join("build");
         let build_s = build_dir.to_string_lossy().into_owned();
         let mut out = Vec::new();
-        let ok_no_ref = ["diff-fuzz", "--cross-isa", "--cases", "2", "--build-dir", &build_s];
+        let ok_no_ref = [
+            "diff-fuzz",
+            "--cross-isa",
+            "--cases",
+            "2",
+            "--build-dir",
+            &build_s,
+        ];
         run_cli(ok_no_ref, &mut out)?;
-        let ok_with_ref = ["diff-fuzz", "--cross-isa", "--cases", "1", "--ref-cmd", "1", "--build-dir", &build_s];
+        let ok_with_ref = [
+            "diff-fuzz",
+            "--cross-isa",
+            "--cases",
+            "1",
+            "--ref-cmd",
+            "1",
+            "--build-dir",
+            &build_s,
+        ];
         run_cli(ok_with_ref, &mut out)?;
 
         let suite = CrossIsaSuite::load_from_build_dir(&build_dir)?;
-        assert_eq!(verify_against_runner(1, 1, &suite, None)?, 0);
-        let true_runner = Some((String::from("sh"), vec![String::from("-c"), String::from("exit 99")]));
-        assert!(verify_against_runner(1, 1, &suite, true_runner).is_err());
+        exercise_verify_against_runner_branches(&suite)?;
 
         // Exercise armv4_img == None branch
         let mut no_v4 = CrossIsaSuite::load_from_build_dir(&build_dir)?;
@@ -996,7 +1163,9 @@ mod tests {
         let mut rng = SplitMix64::new(5);
         let mut bad_w16_case = generate_cross_isa_case(&mut rng, 0);
         bad_w16_case.expected_arith = -999_999;
-        assert!(verify_win16_fuzz_case(5, 0, "w16", &suite.win16_imgs[0].1, &bad_w16_case).is_err());
+        assert!(
+            verify_win16_fuzz_case(5, 0, "w16", &suite.win16_imgs[0].1, &bad_w16_case).is_err()
+        );
 
         // Exercise PE vs DOS divergence error using MEM.EXE in place of WINCMD32.EXE
         let mut bad_pe = CrossIsaSuite::load_from_build_dir(&build_dir)?;
@@ -1017,7 +1186,10 @@ mod tests {
         ] {
             let dst_dir = min_dir.join(sub_dir);
             fs::create_dir_all(&dst_dir)?;
-            fs::copy(build_dir.join(sub_dir).join(bin_name), dst_dir.join(bin_name))?;
+            fs::copy(
+                build_dir.join(sub_dir).join(bin_name),
+                dst_dir.join(bin_name),
+            )?;
         }
         let min_suite = CrossIsaSuite::load_from_build_dir(&min_dir)?;
         assert!(min_suite.armv4_img.is_none());
