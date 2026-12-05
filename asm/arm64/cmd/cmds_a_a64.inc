@@ -1188,16 +1188,29 @@
 .do_verify:
     cmp w21, #2
     b.lo .show_verf
-    ldr x0, [x22, #8]
+    ldr x23, [x22, #8]
+    mov x0, x23
     adr_sym x1, szKwOn_a64
     mov w2, #1
     bl str_cmp_a64
-    mov w23, w0
+    cbnz w0, .chk_verf_off
     bl hal_get_ctx_a64
-    cmp w23, #0
-    cset w1, eq
+    mov w1, #1
     strb w1, [x0, #ARM64_CTX.bVerifyFlag]
     b .ok0
+.chk_verf_off:
+    mov x0, x23
+    adr_sym x1, szKwOff_a64
+    mov w2, #1
+    bl str_cmp_a64
+    cbnz w0, .verf_bad
+    bl hal_get_ctx_a64
+    strb wzr, [x0, #ARM64_CTX.bVerifyFlag]
+    b .ok0
+.verf_bad:
+    mov_imm32 w0, ERR_SYNTAX_ERROR
+    bl print_err_code_a64
+    b .err1
 .show_verf:
     bl hal_get_ctx_a64
     ldrb w0, [x0, #ARM64_CTX.bVerifyFlag]

@@ -114,8 +114,10 @@ jobs:
           sh -n .githooks/pre-commit
           sh -n ci/check_eol.sh
           sh -n ci/run_dos_qemu_matrix.sh
+          sh -n ci/run_win_bento_matrix.sh
           bash -n scripts/build-all.sh scripts/bootstrap-toolchains.sh ci/replicate_ci.sh
           ruby -c ci/dos_qemu_ci.rb
+          ruby -c ci/win_bento_ci.rb
 
       - name: Run asm-lint (100% @tag Docs, CFG Stack Balance, ABI/Clobbers, ISA Purity)
         shell: bash

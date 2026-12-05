@@ -489,6 +489,30 @@ fn m10_vm8086_executes_real_16bit_com_and_mz_exe_on_armv4_and_armv7() -> Result<
         assert_eq!(res.exit_code, 0, "{rel} exit mismatch");
         assert!(res.stdout.contains("VM86_COM_OK") && res.stdout.contains("COM_EL=37"));
         assert!(res.stdout.contains("MZ_REL_OK") && res.stdout.contains("MZ_EL=19"));
+
+        let env2 = Rc::new(RefCell::new(SharedWinEnv::new(false)));
+        let prec_bat = format!("C:{BS}Temp{BS}prec_for.cmd");
+        let body = join_lines(&[
+            "@ECHO OFF".to_owned(),
+            "IF 1==1 (".to_owned(),
+            "    VER >NUL || EXIT /B 1".to_owned(),
+            "    ECHO A32_MULTI_SECOND_OK || EXIT /B 1".to_owned(),
+            ")".to_owned(),
+            "VERIFY BAD_ARG 2>NUL && ECHO A32_BAD_AND || ECHO A32_LEFT_ASSOC_OK".to_owned(),
+            "SET /A CNT=0".to_owned(),
+            "FOR /L %%N IN (1,1,40) DO (".to_owned(),
+            "    VER >NUL || EXIT /B 1".to_owned(),
+            "    SET /A CNT=CNT+1 || EXIT /B 1".to_owned(),
+            ")".to_owned(),
+            "CALL ECHO A32_CNT=%%CNT%%".to_owned(),
+        ]);
+        env2.borrow_mut().write_file(&prec_bat, body.as_bytes());
+        let res2 = run_arm32(&pe, &format!("/C {prec_bat}"), env2)?;
+        assert_eq!(res2.exit_code, 0, "{rel} prec_for exit: {}", res2.stdout);
+        assert!(res2.stdout.contains("A32_MULTI_SECOND_OK"));
+        assert!(res2.stdout.contains("A32_LEFT_ASSOC_OK"));
+        assert!(!res2.stdout.contains("A32_BAD_AND"));
+        assert!(res2.stdout.contains("A32_CNT=40"));
     }
     assert!(tested >= 1, "at least one ARM32 shell binary must be built");
     Ok(())

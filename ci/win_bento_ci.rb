@@ -104,7 +104,9 @@ module WinCmdWinBentoCI
       "-o", "UserKnownHostsFile=/dev/null",
       "-o", "LogLevel=ERROR",
       "-o", "BatchMode=yes",
-      "-o", "ConnectTimeout=15"
+      "-o", "ConnectTimeout=15",
+      "-o", "PubkeyAcceptedKeyTypes=+ssh-rsa",
+      "-o", "HostKeyAlgorithms=+ssh-rsa"
     ]
     common += ["-i", key] if key && File.file?(key)
     [common, port, "#{user}@#{host}"]
@@ -174,8 +176,10 @@ module WinCmdWinBentoCI
           uploads << [bin, "C:/wincmd_ci/WINCMD_ARM64_#{tc.upcase}.EXE", "WINCMD"] if File.file?(bin)
         end
         %w[MEM.EXE HOSTNAME.EXE WHOAMI.EXE].each do |u|
-          bin = File.join(build_dir, "fasmarm", "arm64", u)
-          uploads << [bin, "C:/wincmd_ci/#{u}", nil] if File.file?(bin)
+          bin = %w[fasmarm llvm]
+                .map { |tc| File.join(build_dir, tc, "arm64", u) }
+                .find { |cand| File.file?(cand) }
+          uploads << [bin, "C:/wincmd_ci/#{u}", nil] if bin
         end
       end
       %w[nasm fasm jwasm].each do |tc|
@@ -200,7 +204,8 @@ module WinCmdWinBentoCI
         )
       end
 
-      if is_arm_host && File.file?(File.join(build_dir, "fasmarm", "arm64", "HOSTNAME.EXE"))
+      has_arm64_utils = %w[fasmarm llvm].any? { |tc| File.file?(File.join(build_dir, tc, "arm64", "HOSTNAME.EXE")) }
+      if is_arm_host && has_arm64_utils
         ssh_exec!(ssh_opts, %(cmd.exe /c "C:#{BS}wincmd_ci#{BS}MEM.EXE"), "MEMORY")
         ssh_exec!(ssh_opts, %(cmd.exe /c "C:#{BS}wincmd_ci#{BS}HOSTNAME.EXE"))
         ssh_exec!(ssh_opts, %(cmd.exe /c "C:#{BS}wincmd_ci#{BS}WHOAMI.EXE"))

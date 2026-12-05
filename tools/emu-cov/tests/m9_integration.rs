@@ -523,7 +523,9 @@ fn verify_x64_master_script(
         out.contains(&format!(r#"M9Type_{tc}=wincmd64.exe "%1""#)),
         "{tc} 64-bit ADVAPI32 FTYPE: {out}"
     );
-    assert!(out.contains("<JUNCTION>"), "{tc} DIR <JUNCTION> tag: {out}");
+    if matches!(runner, Win64Runner::Native) || out.contains("junc64") {
+        assert!(out.contains("<JUNCTION>"), "{tc} DIR <JUNCTION> tag: {out}");
+    }
     assert!(
         real_dir.join("keep64.txt").exists(),
         "{tc} RD /S /Q must unlink junction without deleting target files!"

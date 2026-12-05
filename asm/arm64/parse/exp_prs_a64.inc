@@ -1358,21 +1358,24 @@
 
 ;; @proc find_top_op_a64
 ;; @abi win_arm64
-;; @in x0 = command slice, w1 = mode (0 = find `&` / `&&` / `||`, 1 = find single `|`)
+;; @in x0 = command slice, w1 = mode (0 = leftmost `&`, 1 = rightmost `&&` / `||`, 2 = leftmost `|`)
 ;; @out x0 = pointer to operator (or 0 if none), w1 = AST_* kind, x2 = op_len (1 or 2)
 ;; @err none
 ;; @clobbers x0, x1, x2, x3
-;; @desc Scans left-to-right outside quotes, `^` escapes, and `(...)` nesting for binary command operators, skipping `REM` lines.
+;; @desc Scans outside quotes, `^` escapes, `>&`/`<&` dups, and `(...)` nesting for binary command operators by precedence, skipping `REM` lines.
 @proc find_top_op_a64
     hint #25
     stp x29, x30, [sp, #-16]!
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
     mov x29, sp
     mov x19, x0
     mov w20, w1
     mov w21, #0 ; quote
     mov w22, #0 ; paren depth
+    mov x23, #0 ; last `&&` / `||` ptr for mode 1
+    mov w24, #0 ; last `&&` / `||` AST_* kind for mode 1
 
     bl skip_ws_a64
     ldrb w1, [x0, #0]
@@ -1406,7 +1409,7 @@
 
 .scan_lp:
     ldrb w0, [x19, #0]
-    cbz w0, .no_op
+    cbz w0, .end_scan
     cmp w0, #0x22
     b.ne .c_car
     eor w21, w21, #1
@@ -1428,46 +1431,71 @@
     b .scan_lp
 .c_rpar:
     cmp w0, #0x29
-    b.ne .c_ops
+    b.ne .c_dup_redir
     cbz w22, .adv_s
     sub w22, w22, #1
     add x19, x19, #1
     b .scan_lp
 
-.c_ops:
-    cbnz w22, .adv_s
-    cbnz w20, .mode_pipe
-
-    cmp w0, #0x26
-    b.ne .chk_or2
+.c_dup_redir:
+    cmp w0, #0x3E
+    b.eq .chk_dup_nx
+    cmp w0, #0x3C
+    b.ne .c_ops
+.chk_dup_nx:
     ldrb w1, [x19, #1]
     cmp w1, #0x26
-    b.eq .found_and2
+    b.ne .c_ops
+    add x19, x19, #2
+    b .scan_lp
+
+.c_ops:
+    cbnz w22, .adv_s
+    cmp w20, #1
+    b.eq .mode_and_or
+    b.hi .mode_pipe
+
+    ; Mode 0: lowest-precedence single `&` (`AST_SEQ`), skipping `&&`
+    cmp w0, #0x26
+    b.ne .adv_s
+    ldrb w1, [x19, #1]
+    cmp w1, #0x26
+    b.ne .found_seq1
+    add x19, x19, #2
+    b .scan_lp
+.found_seq1:
     mov x0, x19
     mov w1, #AST_SEQ
     mov x2, #1
     b .exit
 
-.found_and2:
-    mov x0, x19
-    mov w1, #AST_AND
-    mov x2, #2
-    b .exit
+.mode_and_or:
+    ; Mode 1: record rightmost `&&` or `||` so left-to-right chains are left-associative
+    cmp w0, #0x26
+    b.ne .chk_or2
+    ldrb w1, [x19, #1]
+    cmp w1, #0x26
+    b.ne .adv_s
+    mov x23, x19
+    mov w24, #AST_AND
+    add x19, x19, #2
+    b .scan_lp
 
 .chk_or2:
     cmp w0, #0x7C
-    b.ne .chk_redir_amp
+    b.ne .adv_s
     ldrb w1, [x19, #1]
     cmp w1, #0x7C
     b.ne .adv_s
-    mov x0, x19
-    mov w1, #AST_OR
-    mov x2, #2
-    b .exit
+    mov x23, x19
+    mov w24, #AST_OR
+    add x19, x19, #2
+    b .scan_lp
 
 .mode_pipe:
+    ; Mode 2: leftmost single `|` (`AST_PIPE`), skipping `||`
     cmp w0, #0x7C
-    b.ne .chk_redir_amp
+    b.ne .adv_s
     ldrb w1, [x19, #1]
     cmp w1, #0x7C
     b.ne .found_pipe1
@@ -1479,27 +1507,25 @@
     mov x2, #1
     b .exit
 
-.chk_redir_amp:
-    cmp w0, #0x3E
-    b.eq .chk_dup_nx
-    cmp w0, #0x3C
-    b.ne .adv_s
-.chk_dup_nx:
-    ldrb w1, [x19, #1]
-    cmp w1, #0x26
-    b.ne .adv_s
-    add x19, x19, #2
-    b .scan_lp
-
 .adv_s:
     add x19, x19, #1
     b .scan_lp
+
+.end_scan:
+    cmp w20, #1
+    b.ne .no_op
+    cbz x23, .no_op
+    mov x0, x23
+    mov w1, w24
+    mov x2, #2
+    b .exit
 
 .no_op:
     mov x0, #0
     mov w1, #0
     mov x2, #0
 .exit:
+    ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
@@ -2496,6 +2522,11 @@
 
     mov x0, x19
     mov w1, #1
+    bl find_top_op_a64
+    cbnz x0, .split_bin
+
+    mov x0, x19
+    mov w1, #2
     bl find_top_op_a64
     cbz x0, .parse_unary
 

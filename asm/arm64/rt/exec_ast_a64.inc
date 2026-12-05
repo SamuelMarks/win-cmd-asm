@@ -1077,6 +1077,7 @@
     ldr x0, [x21, x1]
     mov w1, #0
     bl expand_phase34_a64
+    cbz x0, .err_restore
     uxtw x1, w24
     lsl x1, x1, #3
     str x0, [x23, x1]
@@ -1084,6 +1085,7 @@
     ldr x0, [x21, x1]
     mov w1, #1
     bl expand_phase34_a64
+    cbz x0, .err_restore
     uxtw x1, w24
     lsl x1, x1, #3
     str x0, [x22, x1]

@@ -1246,22 +1246,33 @@
 .do_verify:
     cmp r6, #2
     bcc .show_verf
-    ldr r0, [r7, #4]
+    ldr r4, [r7, #4]
+    mov r0, r4
     adr_sym r1, szKwOn
     mov r2, #1
     bl str_cmp_a32
+    cmp r0, #0
+    bne .chk_verf_off
     bl hal_get_ctx
-    mov r2, r0
-    cmp r2, #0
-    bne .verf_off
     mov r1, #1
     b .verf_st
-.verf_off:
+.chk_verf_off:
+    mov r0, r4
+    adr_sym r1, szKwOff
+    mov r2, #1
+    bl str_cmp_a32
+    cmp r0, #0
+    bne .verf_bad
     bl hal_get_ctx
     mov r1, #0
 .verf_st:
     strb r1, [r0, #ARM32_CTX.bVerifyOn]
     mov r0, #0
+    b .done
+.verf_bad:
+    mov_imm32 r0, ERR_SYNTAX_ERROR
+    bl print_err_code_a32
+    mov r0, #1
     b .done
 .show_verf:
     bl hal_get_ctx

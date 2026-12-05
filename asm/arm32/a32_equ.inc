@@ -6,8 +6,8 @@
 @format inc
 
 ;; @const A32_ARENA_STD
-;; @desc Default 4 MiB VirtualAlloc MEM_RESERVE arena capacity on ARM32 Windows RT/10.
-@const A32_ARENA_STD = 0x00400000
+;; @desc Default 16 MiB VirtualAlloc MEM_RESERVE arena capacity on ARM32 Windows RT/10.
+@const A32_ARENA_STD = 0x01000000
 
 ;; @const A32_ARENA_LOW
 ;; @desc Low-RAM 256 KiB VirtualAlloc fallback arena capacity for Windows CE / Pocket PC ARMv4.

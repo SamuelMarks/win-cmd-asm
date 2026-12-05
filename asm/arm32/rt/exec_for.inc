@@ -563,7 +563,7 @@
 ;; @desc Recursive directory walker for `FOR /R [root] %%I IN (set) DO body`.
 @proc for_walk_rec_a32
     push {r4, r5, r6, r7, r8, r9, lr}
-    sub sp, sp, #332 ; FIND_INFO_A32 at sp+0
+    sub sp, sp, #340 ; FIND_INFO_A32 at sp+0, saved depth at sp+324, saved arenas at sp+328/332
     mov r4, r0 ; node
     mov r5, r1 ; cur dir
     mov r6, r2 ; set string
@@ -571,6 +571,9 @@
     ; Process items in r6 relative to r5
     mov r7, r6
 .it_lp:
+    bl hal_get_ctx
+    ldr r1, [r0, #ARM32_CTX.pArenaPtr]
+    str r1, [sp, #328]
     mov r0, r7
     bl for_next_set_item_a32
     mov r7, r1
@@ -598,7 +601,7 @@
     add r0, r0, #280
     bl arena_alloc_a32
     cmp r0, #0
-    beq .it_lp
+    beq .it_restore_lp
     mov r9, r0
     mov r1, r5
     bl str_copy_a32
@@ -630,6 +633,10 @@
     bl exec_ast_a32
     ldr r0, [sp, #324]
     bl for_pop_vars_to_a32
+.it_restore_lp:
+    bl hal_get_ctx
+    ldr r1, [sp, #328]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
     b .it_lp
 
 .wild_rec:
@@ -639,7 +646,7 @@
     add r0, r0, #280
     bl arena_alloc_a32
     cmp r0, #0
-    beq .it_lp
+    beq .it_restore_lp
     mov r9, r0
     mov r1, r5
     bl str_copy_a32
@@ -658,12 +665,15 @@
     mov r1, sp
     bl hal_find_first
     cmn r0, #1
-    beq .it_lp
+    beq .it_restore_lp
     mov r9, r0 ; hFind
 .wm_lp:
     ldr r0, [sp, #FIND_INFO_A32.dwAttr]
     tst r0, #FILE_ATTRIBUTE_DIRECTORY
     bne .wm_nx
+    bl hal_get_ctx
+    ldr r1, [r0, #ARM32_CTX.pArenaPtr]
+    str r1, [sp, #332]
     mov r0, r5
     bl str_len_a32
     add r0, r0, #280
@@ -694,6 +704,9 @@
     bl exec_ast_a32
     ldr r0, [sp, #324]
     bl for_pop_vars_to_a32
+    bl hal_get_ctx
+    ldr r1, [sp, #332]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
 .wm_nx:
     mov r0, r9
     mov r1, sp
@@ -702,9 +715,12 @@
     bne .wm_lp
     mov r0, r9
     bl hal_find_close
-    b .it_lp
+    b .it_restore_lp
 
 .recurse_subs:
+    bl hal_get_ctx
+    ldr r1, [sp, #328]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
     mov r0, r5
     bl str_len_a32
     add r0, r0, #16
@@ -753,6 +769,9 @@
     cmp r1, #0
     beq .sd_nx
 .sd_go:
+    bl hal_get_ctx
+    ldr r1, [r0, #ARM32_CTX.pArenaPtr]
+    str r1, [sp, #332]
     mov r0, r5
     bl str_len_a32
     add r0, r0, #280
@@ -776,6 +795,9 @@
     mov r1, r8
     mov r2, r6
     bl for_walk_rec_a32
+    bl hal_get_ctx
+    ldr r1, [sp, #332]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
 .sd_nx:
     mov r0, r9
     mov r1, sp
@@ -786,7 +808,7 @@
     bl hal_find_close
 
 .done:
-    add sp, sp, #332
+    add sp, sp, #340
     pop {r4, r5, r6, r7, r8, r9, lr}
     bx lr
 @endproc
@@ -800,11 +822,15 @@
 ;; @desc Tokenizes one `FOR /F` input line and binds `%%I`, `%%J`, ... on pForStack.
 @proc for_f_process_line_a32
     push {r4, r5, r6, r7, r8, r9, r10, lr}
-    sub sp, sp, #80 ; up to 16 extracted token ptrs at sp+0..63, saved depth at sp+68
+    sub sp, sp, #80 ; up to 16 extracted token ptrs at sp+0..63, saved depth at sp+68, saved arena at sp+72
     mov r4, r0 ; node
     mov r5, r1 ; line
     mov r6, r2 ; delims
     mov r7, r3 ; packed opts
+
+    bl hal_get_ctx
+    ldr r1, [r0, #ARM32_CTX.pArenaPtr]
+    str r1, [sp, #72]
 
     ldrb r0, [r5, #0]
     cmp r0, #0
@@ -978,6 +1004,9 @@
     bl for_pop_vars_to_a32
 
 .done:
+    bl hal_get_ctx
+    ldr r1, [sp, #72]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
     add sp, sp, #80
     pop {r4, r5, r6, r7, r8, r9, r10, lr}
     bx lr
@@ -1341,6 +1370,9 @@
     beq .ok0
 
 .pl_lp:
+    bl hal_get_ctx
+    ldr r1, [r0, #ARM32_CTX.pArenaPtr]
+    str r1, [sp, #344]
     mov r0, r6
     bl for_next_set_item_a32
     mov r6, r1
@@ -1372,6 +1404,10 @@
     bl exec_ast_a32
     ldr r0, [sp, #324]
     bl for_pop_vars_to_a32
+.pl_restore_lp:
+    bl hal_get_ctx
+    ldr r1, [sp, #344]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
     b .pl_lp
 
 .pl_wild:
@@ -1402,7 +1438,7 @@
     mov r1, sp
     bl hal_find_first
     cmn r0, #1
-    beq .pl_lp
+    beq .pl_restore_lp
     str r0, [sp, #328] ; hFind
 
 .pw_lp:
@@ -1432,6 +1468,9 @@
 
 .pw_emit:
     ; Build bound value: either bare `szName` or `r7_prefix + szName`
+    bl hal_get_ctx
+    ldr r1, [r0, #ARM32_CTX.pArenaPtr]
+    str r1, [sp, #340]
     add r0, r9, #280
     bl arena_alloc_a32
     cmp r0, #0
@@ -1456,6 +1495,9 @@
     bl exec_ast_a32
     ldr r0, [sp, #324]
     bl for_pop_vars_to_a32
+    bl hal_get_ctx
+    ldr r1, [sp, #340]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
 
 .pw_nx:
     ldr r0, [sp, #328]
@@ -1465,7 +1507,7 @@
     bne .pw_lp
     ldr r0, [sp, #328]
     bl hal_find_close
-    b .pl_lp
+    b .pl_restore_lp
 
 .do_rec_r:
     ldr r0, [r4, #AST_NODE_A32.pExtra]
@@ -1525,6 +1567,9 @@
     cmp r7, r9
     blt .ok0
 .num_body:
+    bl hal_get_ctx
+    ldr r1, [r0, #ARM32_CTX.pArenaPtr]
+    str r1, [sp, #340]
     mov r0, r7
     add r1, sp, #328
     bl fmt_i32_a32
@@ -1542,6 +1587,9 @@
     bl exec_ast_a32
     ldr r0, [sp, #324]
     bl for_pop_vars_to_a32
+    bl hal_get_ctx
+    ldr r1, [sp, #340]
+    str r1, [r0, #ARM32_CTX.pArenaPtr]
 
     add r7, r7, r8
     b .num_lp

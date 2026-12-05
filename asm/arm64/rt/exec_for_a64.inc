@@ -560,7 +560,7 @@
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
-    sub sp, sp, #336 ; FIND_INFO_A64 (320B) at sp+0, saved depth at sp+324
+    sub sp, sp, #352 ; FIND_INFO_A64 (320B) at sp+0, saved depth at sp+324, saved arena at sp+336
     mov x29, sp
     mov x19, x0 ; node
     mov x20, x1 ; cur dir
@@ -568,6 +568,9 @@
 
     mov x22, x21
 .it_lp:
+    bl hal_get_ctx_a64
+    ldr x1, [x0, #ARM64_CTX.pArenaPtr]
+    str x1, [sp, #336]
     mov x0, x22
     bl for_next_set_item_a64
     mov x22, x1
@@ -590,7 +593,7 @@
     bl str_len_a64
     add x0, x0, #320
     bl arena_alloc_a64
-    cbz x0, .it_lp
+    cbz x0, .it_restore_lp
     mov x24, x0
     mov x1, x20
     bl str_copy_a64
@@ -621,6 +624,10 @@
     bl exec_ast_a64
     ldr w0, [sp, #324]
     bl for_pop_vars_to_a64
+.it_restore_lp:
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #336]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
     b .it_lp
 
 .wild_rec:
@@ -628,7 +635,7 @@
     bl str_len_a64
     add x0, x0, #320
     bl arena_alloc_a64
-    cbz x0, .it_lp
+    cbz x0, .it_restore_lp
     mov x24, x0
     mov x1, x20
     bl str_copy_a64
@@ -647,11 +654,14 @@
     mov x1, sp
     bl hal_find_first_a64
     cmn x0, #1
-    b.eq .it_lp
+    b.eq .it_restore_lp
     mov x24, x0 ; hFind
 .wm_lp:
     ldr w0, [sp, #FIND_INFO_A64.dwAttr]
     tbnz w0, #4, .wm_nx
+    bl hal_get_ctx_a64
+    ldr x1, [x0, #ARM64_CTX.pArenaPtr]
+    str x1, [sp, #344]
     mov x0, x20
     bl str_len_a64
     add x0, x0, #320
@@ -681,6 +691,9 @@
     bl exec_ast_a64
     ldr w0, [sp, #324]
     bl for_pop_vars_to_a64
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #344]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
 .wm_nx:
     mov x0, x24
     mov x1, sp
@@ -688,9 +701,12 @@
     cbnz w0, .wm_lp
     mov x0, x24
     bl hal_find_close_a64
-    b .it_lp
+    b .it_restore_lp
 
 .recurse_subs:
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #336]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
     mov x0, x20
     bl str_len_a64
     add x0, x0, #16
@@ -732,6 +748,9 @@
     ldrb w1, [x0, #2]
     cbz w1, .sd_nx
 .sd_go:
+    bl hal_get_ctx_a64
+    ldr x1, [x0, #ARM64_CTX.pArenaPtr]
+    str x1, [sp, #344]
     mov x0, x20
     bl str_len_a64
     add x0, x0, #320
@@ -754,6 +773,9 @@
     mov x1, x23
     mov x2, x21
     bl for_walk_rec_a64
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #344]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
 .sd_nx:
     mov x0, x24
     mov x1, sp
@@ -763,7 +785,7 @@
     bl hal_find_close_a64
 
 .done:
-    add sp, sp, #336
+    add sp, sp, #352
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
@@ -786,12 +808,16 @@
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
     stp x25, x26, [sp, #-16]!
-    sub sp, sp, #144 ; 16 qword token ptrs at sp+0..127, saved depth at sp+128
+    sub sp, sp, #144 ; 16 qword token ptrs at sp+0..127, saved depth at sp+128, saved arena at sp+136
     mov x29, sp
     mov x19, x0 ; node
     mov x20, x1 ; line
     mov x21, x2 ; delims
     mov w22, w3 ; packed opts
+
+    bl hal_get_ctx_a64
+    ldr x1, [x0, #ARM64_CTX.pArenaPtr]
+    str x1, [sp, #136]
 
     ldrb w0, [x20, #0]
     cbz w0, .done
@@ -945,6 +971,9 @@
     bl for_pop_vars_to_a64
 
 .done:
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #136]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
     add sp, sp, #144
     ldp x25, x26, [sp], #16
     ldp x23, x24, [sp], #16
@@ -1271,7 +1300,7 @@
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
-    sub sp, sp, #352 ; FIND_INFO_A64 (320B) at sp+0, saved depth at sp+324, hFind at sp+328, numBuf at sp+336
+    sub sp, sp, #368 ; FIND_INFO_A64 (320B) at sp+0, saved depth at sp+324, hFind at sp+328, numBuf at sp+336, saved arenas at sp+352/360
     mov x29, sp
     mov x19, x0
     ldrb w20, [x19, #AST_NODE_A64.bSubKind]
@@ -1292,6 +1321,9 @@
     cbz x21, .ok0
 
 .pl_lp:
+    bl hal_get_ctx_a64
+    ldr x1, [x0, #ARM64_CTX.pArenaPtr]
+    str x1, [sp, #360]
     mov x0, x21
     bl for_next_set_item_a64
     mov x21, x1
@@ -1320,6 +1352,10 @@
     bl exec_ast_a64
     ldr w0, [sp, #324]
     bl for_pop_vars_to_a64
+.pl_restore_lp:
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #360]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
     b .pl_lp
 
 .pl_wild:
@@ -1351,7 +1387,7 @@
     mov x1, sp
     bl hal_find_first_a64
     cmn x0, #1
-    b.eq .pl_lp
+    b.eq .pl_restore_lp
     str x0, [sp, #328]
 
 .pw_lp:
@@ -1376,6 +1412,9 @@
     tbz w0, #4, .pw_nx
 
 .pw_emit:
+    bl hal_get_ctx_a64
+    ldr x1, [x0, #ARM64_CTX.pArenaPtr]
+    str x1, [sp, #352]
     add x0, x24, #320
     bl arena_alloc_a64
     cbz x0, .pw_nx
@@ -1398,6 +1437,9 @@
     bl exec_ast_a64
     ldr w0, [sp, #324]
     bl for_pop_vars_to_a64
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #352]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
 
 .pw_nx:
     ldr x0, [sp, #328]
@@ -1406,7 +1448,7 @@
     cbnz w0, .pw_lp
     ldr x0, [sp, #328]
     bl hal_find_close_a64
-    b .pl_lp
+    b .pl_restore_lp
 
 .do_rec_r:
     ldr x0, [x19, #AST_NODE_A64.pExtra]
@@ -1459,6 +1501,9 @@
     cmp w22, w24
     b.lt .ok0
 .num_body:
+    bl hal_get_ctx_a64
+    ldr x1, [x0, #ARM64_CTX.pArenaPtr]
+    str x1, [sp, #352]
     mov w0, w22
     add x1, sp, #336
     bl fmt_i32_a64
@@ -1476,13 +1521,16 @@
     bl exec_ast_a64
     ldr w0, [sp, #324]
     bl for_pop_vars_to_a64
+    bl hal_get_ctx_a64
+    ldr x1, [sp, #352]
+    str x1, [x0, #ARM64_CTX.pArenaPtr]
 
     add w22, w22, w23
     b .num_lp
 
 .ok0:
     mov w0, #0
-    add sp, sp, #352
+    add sp, sp, #368
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16

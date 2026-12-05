@@ -6,8 +6,8 @@
 @format inc
 
 ;; @const A64_ARENA_RESERVE
-;; @desc Default 4 MiB statement bump-arena reservation via VirtualAlloc(MEM_RESERVE).
-@const A64_ARENA_RESERVE = 4194304
+;; @desc Default 64 MiB statement bump-arena reservation via VirtualAlloc(MEM_RESERVE).
+@const A64_ARENA_RESERVE = 67108864
 
 ;; @const A64_ARENA_CHUNK
 ;; @desc 64 KiB on-demand MEM_COMMIT increment for the statement bump-arena.

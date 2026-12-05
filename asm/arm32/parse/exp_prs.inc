@@ -1286,18 +1286,20 @@
 
 ;; @proc find_top_op_a32
 ;; @abi arm_ce
-;; @in r0 = command slice, r1 = mode (0 = find `&` / `&&` / `||`, 1 = find single `|`)
+;; @in r0 = command slice, r1 = mode (0 = leftmost `&`, 1 = rightmost `&&` / `||`, 2 = leftmost `|`)
 ;; @out r0 = pointer to operator (or 0 if none), r1 = AST_* kind, r2 = op_len (1 or 2)
 ;; @err none
 ;; @clobbers r0, r1, r2, r3, lr
-;; @desc Scans left-to-right outside quotes, `^` escapes, and `(...)` nesting for binary command operators, skipping `REM` lines!
+;; @desc Scans outside quotes, `^` escapes, `>&`/`<&` dups, and `(...)` nesting for binary command operators by precedence, skipping `REM` lines!
 @proc find_top_op_a32
-    push {r4, r5, r6, r7, lr}
+    push {r4, r5, r6, r7, r8, r9, lr}
     sub sp, sp, #4
     mov r4, r0
     mov r5, r1
     mov r6, #0 ; quote
     mov r7, #0 ; paren depth
+    mov r8, #0 ; last `&&` / `||` ptr for mode 1
+    mov r9, #0 ; last `&&` / `||` AST_* kind for mode 1
 
     ; Check if command starts with `REM ` or `::` -> never split on `&` or `|`!
     bl skip_ws_a32
@@ -1334,7 +1336,7 @@
 .scan_lp:
     ldrb r0, [r4, #0]
     cmp r0, #0
-    beq .no_op
+    beq .end_scan
     cmp r0, #0x22
     bne .c_car
     eor r6, r6, #1
@@ -1358,59 +1360,73 @@
     b .scan_lp
 .c_rpar:
     cmp r0, #0x29 ; ')'
-    bne .c_ops
+    bne .c_dup_redir
     cmp r7, #0
     beq .adv_s
     sub r7, r7, #1
     add r4, r4, #1
     b .scan_lp
 
+.c_dup_redir:
+    ; Skip `>&` and `<&` handle dup sequences so `&` inside `2>&1` is NEVER mistaken for `AST_SEQ`!
+    cmp r0, #0x3E
+    beq .chk_dup_nx
+    cmp r0, #0x3C
+    bne .c_ops
+.chk_dup_nx:
+    ldrb r1, [r4, #1]
+    cmp r1, #0x26
+    bne .c_ops
+    add r4, r4, #2
+    b .scan_lp
+
 .c_ops:
     cmp r7, #0
     bne .adv_s
-    cmp r5, #0
-    bne .mode_pipe
+    cmp r5, #1
+    beq .mode_and_or
+    bhi .mode_pipe
 
-    ; Mode 0: `&&`, `||`, or `&` (taking care not to treat `2>&1` or `<&` as `&`!)
+    ; Mode 0: lowest-precedence single `&` (`AST_SEQ`), skipping `&&`
     cmp r0, #0x26 ; '&'
-    bne .chk_or2
-    ; Check if preceded by `>` or `<` (`2>&1`)!
+    bne .adv_s
     ldrb r1, [r4, #1]
     cmp r1, #0x26
-    beq .found_and2
-    ; Single `&` — verify previous char is not `>` or `<`
-    ; (Caller passes start in original r0; we check [r4-1] safely only if not at start; simpler: check during scan!)
+    bne .found_seq1
+    add r4, r4, #2
+    b .scan_lp
+.found_seq1:
     mov r0, r4
     mov r1, #AST_SEQ
     mov r2, #1
-    add sp, sp, #4
-    pop {r4, r5, r6, r7, lr}
-    bx lr
+    b .exit
 
-.found_and2:
-    mov r0, r4
-    mov r1, #AST_AND
-    mov r2, #2
-    add sp, sp, #4
-    pop {r4, r5, r6, r7, lr}
-    bx lr
+.mode_and_or:
+    ; Mode 1: record rightmost `&&` or `||` so left-to-right chains are left-associative
+    cmp r0, #0x26 ; '&'
+    bne .chk_or2
+    ldrb r1, [r4, #1]
+    cmp r1, #0x26
+    bne .adv_s
+    mov r8, r4
+    mov r9, #AST_AND
+    add r4, r4, #2
+    b .scan_lp
 
 .chk_or2:
     cmp r0, #0x7C ; '|'
-    bne .chk_redir_amp
+    bne .adv_s
     ldrb r1, [r4, #1]
     cmp r1, #0x7C
     bne .adv_s
-    mov r0, r4
-    mov r1, #AST_OR
-    mov r2, #2
-    add sp, sp, #4
-    pop {r4, r5, r6, r7, lr}
-    bx lr
+    mov r8, r4
+    mov r9, #AST_OR
+    add r4, r4, #2
+    b .scan_lp
 
 .mode_pipe:
     cmp r0, #0x7C
-    bne .chk_redir_amp
+    bne .adv_s
     ldrb r1, [r4, #1]
     cmp r1, #0x7C
     bne .found_pipe1
@@ -1420,33 +1436,29 @@
     mov r0, r4
     mov r1, #AST_PIPE
     mov r2, #1
-    add sp, sp, #4
-    pop {r4, r5, r6, r7, lr}
-    bx lr
-
-.chk_redir_amp:
-    ; Skip `>&` and `<&` handle dup sequences so `&` inside `2>&1` is NEVER mistaken for `AST_SEQ`!
-    cmp r0, #0x3E
-    beq .chk_dup_nx
-    cmp r0, #0x3C
-    bne .adv_s
-.chk_dup_nx:
-    ldrb r1, [r4, #1]
-    cmp r1, #0x26
-    bne .adv_s
-    add r4, r4, #2
-    b .scan_lp
+    b .exit
 
 .adv_s:
     add r4, r4, #1
     b .scan_lp
 
+.end_scan:
+    cmp r5, #1
+    bne .no_op
+    cmp r8, #0
+    beq .no_op
+    mov r0, r8
+    mov r1, r9
+    mov r2, #2
+    b .exit
+
 .no_op:
     mov r0, #0
     mov r1, #0
     mov r2, #0
+.exit:
     add sp, sp, #4
-    pop {r4, r5, r6, r7, lr}
+    pop {r4, r5, r6, r7, r8, r9, lr}
     bx lr
 @endproc
 
@@ -1790,16 +1802,23 @@
     cmp r0, #0
     beq .ret_null
 
-    ; Check lowest-precedence `&`, `&&`, `||`
+    ; Check lowest-precedence `&`
     mov r0, r4
     mov r1, #0
     bl find_top_op_a32
     cmp r0, #0
     bne .split_bin
 
-    ; Check higher-precedence `|`
+    ; Check middle-precedence rightmost `&&` / `||`
     mov r0, r4
     mov r1, #1
+    bl find_top_op_a32
+    cmp r0, #0
+    bne .split_bin
+
+    ; Check highest-precedence `|`
+    mov r0, r4
+    mov r1, #2
     bl find_top_op_a32
     cmp r0, #0
     beq .parse_unary

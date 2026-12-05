@@ -95,53 +95,78 @@
     cmp w22, #2
     b.hs .read_u16
 
-    ; UTF-8 / ASCII / OEM chunked byte reader (up to 512 bytes per chunk)
+    ; UTF-8 / ASCII / OEM chunked byte reader (up to A64_LINE_MAX across 512-byte chunks)
+    mov x24, #0 ; raw bytes consumed
+    mov x25, #0 ; output bytes emitted
+    mov w26, #0 ; saw any byte before EOF
+
+.u8_chunk:
     mov x0, x21
     mov x1, sp
     mov w2, #512
     bl hal_read_handle_a64
-    mov w23, w0 ; bytes read
-    mov x0, x21
-    bl hal_close_handle_a64
-
-    cbz w23, .eof
-    uxtw x23, w23
-    mov x24, #0 ; raw bytes consumed
-    mov x25, #0 ; output bytes emitted
+    cbz w0, .u8_eof_or_done
+    uxtw x23, w0 ; chunk len
+    mov x22, #0  ; chunk idx
 
 .u8_lp:
-    cmp x24, x23
-    b.hs .u8_done
-    ldrb w0, [sp, x24]
+    cmp x22, x23
+    b.hs .u8_chunk
+    ldrb w0, [sp, x22]
     cmp w0, #0x1A ; Ctrl+Z immediate EOF
     b.eq .u8_ctrlz
+    mov w26, #1
+    add x22, x22, #1
     add x24, x24, #1
     cmp w0, #0x0A ; LF
-    b.eq .u8_done
+    b.eq .u8_close_done
     cmp w0, #0x0D ; CR
-    b.ne .u8_store
-    cmp x24, x23
-    b.hs .u8_done
-    ldrb w1, [sp, x24]
-    cmp w1, #0x0A
-    b.ne .u8_done
-    add x24, x24, #1
-    b .u8_done
-.u8_store:
+    b.eq .u8_on_cr
+    mov_imm32 x1, 16380
+    cmp x25, x1
+    b.hs .u8_lp
     strb w0, [x20, x25]
     add x25, x25, #1
     b .u8_lp
 
+.u8_on_cr:
+    cmp x22, x23
+    b.lo .u8_peek_buf
+    mov x0, x21
+    mov x1, sp
+    mov w2, #1
+    bl hal_read_handle_a64
+    cbz w0, .u8_close_done
+    ldrb w1, [sp, #0]
+    cmp w1, #0x0A
+    b.ne .u8_close_done
+    add x24, x24, #1
+    b .u8_close_done
+.u8_peek_buf:
+    ldrb w1, [sp, x22]
+    cmp w1, #0x0A
+    b.ne .u8_close_done
+    add x24, x24, #1
+    b .u8_close_done
+
 .u8_ctrlz:
-    cbz x25, .eof_advance_z
-    b .u8_done
-.eof_advance_z:
+    cbnz w26, .u8_close_done
+    mov x0, x21
+    bl hal_close_handle_a64
     ldr x0, [x19, #BATCH_FRAME_A64.uFileOff]
     add x0, x0, #1
     str x0, [x19, #BATCH_FRAME_A64.uFileOff]
     b .eof
 
-.u8_done:
+.u8_eof_or_done:
+    cbnz w26, .u8_close_done
+    mov x0, x21
+    bl hal_close_handle_a64
+    b .eof
+
+.u8_close_done:
+    mov x0, x21
+    bl hal_close_handle_a64
     strb wzr, [x20, x25]
     ldr x0, [x19, #BATCH_FRAME_A64.uFileOff]
     add x0, x0, x24

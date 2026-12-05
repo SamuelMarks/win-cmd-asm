@@ -188,8 +188,13 @@ GOTO :AFTER_LLVM
 :BUILD_LLVM_MC
 IF NOT EXIST "build/llvm/arm32" MKDIR "build/llvm/arm32"
 IF NOT EXIST "build/llvm/arm64" MKDIR "build/llvm/arm64"
+DEL /F /Q "build/wincmd_selfhost.old" >NUL 2>NUL
+IF EXIST "build/llvm/arm32/WINCMD_ARM32.EXE" DEL /F /Q "build/llvm/arm32/WINCMD_ARM32.EXE" >NUL 2>NUL
+IF EXIST "build/llvm/arm32/WINCMD_ARM32.EXE" MOVE /Y "build/llvm/arm32/WINCMD_ARM32.EXE" "build/wincmd_selfhost.old" >NUL 2>NUL
 llvm-mc -triple=thumbv7a-pc-windows-msvc -mattr=+hwdiv --fatal-warnings -I dist/src/llvm-mc/arm32/v7 -filetype=obj dist/src/llvm-mc/arm32/v7/wincmdv7.asm -o build/llvm/arm32/wincmdv7.obj || EXIT /B 1
 lld-link /WX /NOLOGO /NODEFAULTLIB /BREPRO /STACK:1048576,65536 /SUBSYSTEM:CONSOLE,6.02 /DYNAMICBASE /NXCOMPAT /GUARD:CF /MANIFEST:EMBED /MANIFESTINPUT:asm/x86_64/wincmd64.manifest /ENTRY:mainCRTStartup build/llvm/arm32/wincmdv7.obj build/libs/kernel32_arm32.lib /OUT:build/llvm/arm32/WINCMD_ARM32.EXE || EXIT /B 1
+IF EXIST "build/llvm/arm64/WINCMD_ARM64.EXE" DEL /F /Q "build/llvm/arm64/WINCMD_ARM64.EXE" >NUL 2>NUL
+IF EXIST "build/llvm/arm64/WINCMD_ARM64.EXE" MOVE /Y "build/llvm/arm64/WINCMD_ARM64.EXE" "build/wincmd_selfhost.old" >NUL 2>NUL
 llvm-mc -triple=aarch64-pc-windows-msvc --fatal-warnings -I dist/src/llvm-mc/arm64 -filetype=obj dist/src/llvm-mc/arm64/wincmda64.asm -o build/llvm/arm64/wincmda64.obj || EXIT /B 1
 lld-link /WX /NOLOGO /NODEFAULTLIB /BREPRO /STACK:1048576,65536 /SUBSYSTEM:CONSOLE,10.0 /HIGHENTROPYVA /DYNAMICBASE /NXCOMPAT /GUARD:CF /MANIFEST:EMBED /MANIFESTINPUT:asm/x86_64/wincmd64.manifest /ENTRY:mainCRTStartup build/llvm/arm64/wincmda64.obj build/libs/kernel32_arm64.lib /OUT:build/llvm/arm64/WINCMD_ARM64.EXE || EXIT /B 1
 FOR %%U IN (mem attrib find findstr sort more fc comp tree where xcopy replace robocopy choice timeout truename reg hostname whoami) DO (
@@ -203,8 +208,13 @@ GOTO :AFTER_LLVM
 :BUILD_LLVM_CLANG
 IF NOT EXIST "build/llvm/arm32" MKDIR "build/llvm/arm32"
 IF NOT EXIST "build/llvm/arm64" MKDIR "build/llvm/arm64"
+DEL /F /Q "build/wincmd_selfhost.old" >NUL 2>NUL
+IF EXIST "build/llvm/arm32/WINCMD_ARM32.EXE" DEL /F /Q "build/llvm/arm32/WINCMD_ARM32.EXE" >NUL 2>NUL
+IF EXIST "build/llvm/arm32/WINCMD_ARM32.EXE" MOVE /Y "build/llvm/arm32/WINCMD_ARM32.EXE" "build/wincmd_selfhost.old" >NUL 2>NUL
 clang -cc1as -triple thumbv7a-pc-windows-msvc -target-feature +hwdiv -I dist/src/llvm-mc/arm32/v7 -filetype obj dist/src/llvm-mc/arm32/v7/wincmdv7.asm -o build/llvm/arm32/wincmdv7.obj || EXIT /B 1
 lld-link /WX /NOLOGO /NODEFAULTLIB /BREPRO /STACK:1048576,65536 /SUBSYSTEM:CONSOLE,6.02 /DYNAMICBASE /NXCOMPAT /GUARD:CF /MANIFEST:EMBED /MANIFESTINPUT:asm/x86_64/wincmd64.manifest /ENTRY:mainCRTStartup build/llvm/arm32/wincmdv7.obj build/libs/kernel32_arm32.lib /OUT:build/llvm/arm32/WINCMD_ARM32.EXE || EXIT /B 1
+IF EXIST "build/llvm/arm64/WINCMD_ARM64.EXE" DEL /F /Q "build/llvm/arm64/WINCMD_ARM64.EXE" >NUL 2>NUL
+IF EXIST "build/llvm/arm64/WINCMD_ARM64.EXE" MOVE /Y "build/llvm/arm64/WINCMD_ARM64.EXE" "build/wincmd_selfhost.old" >NUL 2>NUL
 clang -cc1as -triple aarch64-pc-windows-msvc -I dist/src/llvm-mc/arm64 -filetype obj dist/src/llvm-mc/arm64/wincmda64.asm -o build/llvm/arm64/wincmda64.obj || EXIT /B 1
 lld-link /WX /NOLOGO /NODEFAULTLIB /BREPRO /STACK:1048576,65536 /SUBSYSTEM:CONSOLE,10.0 /HIGHENTROPYVA /DYNAMICBASE /NXCOMPAT /GUARD:CF /MANIFEST:EMBED /MANIFESTINPUT:asm/x86_64/wincmd64.manifest /ENTRY:mainCRTStartup build/llvm/arm64/wincmda64.obj build/libs/kernel32_arm64.lib /OUT:build/llvm/arm64/WINCMD_ARM64.EXE || EXIT /B 1
 FOR %%U IN (mem attrib find findstr sort more fc comp tree where xcopy replace robocopy choice timeout truename reg hostname whoami) DO (

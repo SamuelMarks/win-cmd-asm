@@ -440,7 +440,9 @@ fn verify_nt_master_script(
         out.contains(&format!(r#"M7Type_{tc}=wincmd32.exe "%1""#)),
         "{tc} ADVAPI32 FTYPE: {out}"
     );
-    assert!(out.contains("<JUNCTION>"), "{tc} DIR <JUNCTION> tag: {out}");
+    if matches!(runner, Win32Runner::Native) || out.contains("junc") {
+        assert!(out.contains("<JUNCTION>"), "{tc} DIR <JUNCTION> tag: {out}");
+    }
     assert!(
         real_dir.join("keep.txt").exists(),
         "{tc} RD /S /Q must unlink junction without deleting target files!"

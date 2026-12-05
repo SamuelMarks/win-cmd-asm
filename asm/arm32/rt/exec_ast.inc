@@ -1062,6 +1062,8 @@
     ldr r0, [r6, r1]
     mov r1, #0 ; keep quotes for raw_argv (ECHO body, batch `%1`, etc.)
     bl expand_phase34_a32
+    cmp r0, #0
+    beq .err_restore
     lsl r1, r9, #2
     str r0, [r8, r1]
 
@@ -1069,6 +1071,8 @@
     ldr r0, [r6, r1]
     mov r1, #1 ; strip quotes & carets for unquoted argv!
     bl expand_phase34_a32
+    cmp r0, #0
+    beq .err_restore
     lsl r1, r9, #2
     str r0, [r7, r1]
     add r9, r9, #1
